@@ -8,10 +8,11 @@ Gym sends chat completions. The server renders each one with the trainer's token
 as a token-ID ``/completions`` request. It returns the generated token IDs and log-probs that
 training needs.
 
-Tool calls use the Qwen3-coder XML format of the Nemotron 3 chat templates
-(``<tool_call><function=name><parameter=key>value</parameter></function></tool_call>``). A later
-turn of a multi-turn trajectory starts from the previous turn's exact prompt and generated token
-IDs. Only the messages after that turn are rendered, so the trajectory's token prefix never
+Tool calls support the Qwen3-coder XML format of the Nemotron 3 chat templates
+(``<tool_call><function=name><parameter=key>value</parameter></function></tool_call>``) and the
+GLM XML format (``<tool_call>name<arg_key>key</arg_key><arg_value>value</arg_value></tool_call>``).
+A later turn of a multi-turn trajectory starts from the previous turn's exact prompt and generated
+token IDs. Only the messages after that turn are rendered, so the trajectory's token prefix never
 changes.
 
 Each request carries the identity that the deployment serves as its cache salt, read from the
