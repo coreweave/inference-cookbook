@@ -23,16 +23,21 @@ from typing import Any
 
 MODEL_DIR = Path("responses_api_models") / "vllm_model"
 ENTRYPOINT = "cwtrain_tool_app.py"
-_TOOL_CALL = re.compile(r"<tool_call>((?:(?!<tool_call>).)*?)</tool_call>", re.S)
-_QWEN_CALL = re.compile(r"\s*<function=([^>\n]+)>(.*?)</function>\s*", re.S)
-_PARAMETER = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
-_GLM_CALL = re.compile(r"\s*([^<>\s]+)\s*(.*)", re.S)
-_GLM_ARGUMENT = re.compile(
-    r"\s*<arg_key>([^<>]*\S[^<>]*)</arg_key>\s*<arg_value>"
-    r"((?:(?!</?(?:tool_call|arg_key|arg_value)\b).)*)"
-    r"</arg_value>\s*",
-    re.S,
+_QWEN_CALL = (
+    r"<tool_call>\s*<function=(?P<qwen_name>[^>\n]+)>(?P<qwen_body>.*?)</function>\s*</tool_call>"
 )
+_PARAMETER = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
+_GLM_ARGUMENT_PATTERN = (
+    r"<arg_key>([^<>]+)</arg_key>\s*<arg_value>"
+    r"((?:(?!</?(?:tool_call|arg_key|arg_value)\b).)*)"
+    r"</arg_value>\s*"
+)
+_GLM_ARGUMENT = re.compile(_GLM_ARGUMENT_PATTERN, re.S)
+_GLM_CALL = (
+    r"<tool_call>\s*(?P<glm_name>[A-Za-z_][A-Za-z0-9_.-]*)\s*"
+    rf"(?P<glm_args>(?:{_GLM_ARGUMENT_PATTERN})*)</tool_call>"
+)
+_TOOL_CALL = re.compile(rf"{_QWEN_CALL}|{_GLM_CALL}", re.S)
 
 
 def _argument(value: str, schema: dict | None) -> Any:
@@ -45,38 +50,26 @@ def _argument(value: str, schema: dict | None) -> Any:
         return value
 
 
-def _call(body: str) -> tuple[str, list[tuple[str, str]]] | None:
-    """Read one complete call; do not turn a partial GLM argument into an empty call."""
-    if match := _QWEN_CALL.fullmatch(body):
-        return match.group(1).strip(), _PARAMETER.findall(match.group(2))
-    match = _GLM_CALL.fullmatch(body)
-    if not match:
-        return None
-    name, arguments = match.groups()
-    pairs = []
-    position = 0
-    while position < len(arguments):
-        argument = _GLM_ARGUMENT.match(arguments, position)
-        if not argument:
-            return None
-        pairs.append(argument.groups())
-        position = argument.end()
-    return name, pairs
-
-
 def parse_tool_calls(text: str, tools: list | None = None) -> tuple[str, list[dict]]:
     """Split generated text into its content and complete Nemotron or GLM tool calls."""
     schemas = {}
     for tool in tools or []:
         function = tool.get("function", tool)
-        schemas[function.get("name")] = (function.get("parameters") or {}).get("properties") or {}
+        if tool_name := function.get("name"):
+            schemas[tool_name] = (function.get("parameters") or {}).get("properties") or {}
     calls = []
     first_call = None
     for match in _TOOL_CALL.finditer(text):
-        parsed = _call(match.group(1))
-        if parsed is None:
-            continue
-        name, pairs = parsed
+        if match.group("qwen_name") is not None:
+            name = match.group("qwen_name").strip()
+            pairs = _PARAMETER.findall(match.group("qwen_body"))
+        else:
+            name = match.group("glm_name")
+            if schemas and name not in schemas:
+                continue
+            pairs = _GLM_ARGUMENT.findall(match.group("glm_args"))
+            if any(not key.strip() for key, _ in pairs):
+                continue
         properties = schemas.get(name, {})
         arguments = {
             key.strip(): _argument(value, properties.get(key.strip())) for key, value in pairs

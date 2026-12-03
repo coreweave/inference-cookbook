@@ -160,6 +160,7 @@ def test_tool_calls_keep_source_order_and_support_no_arguments():
         "<tool_call>search<arg_key>query</arg_key><arg_value>a</arg_value>extra</tool_call>",
         "<tool_call>search invalid argument</tool_call>",
         "<tool_call><function=search><parameter=q>missing close</parameter></tool_call>",
+        '<tool_call>{"name":"search","arguments":{"query":"x"}}</tool_call>',
         "<tool_call></tool_call>",
     ],
 )
@@ -167,6 +168,54 @@ def test_incomplete_or_malformed_glm_call_remains_text(text):
     from cwtrain.integrations.gym_tool_calls import parse_tool_calls
 
     assert parse_tool_calls(text) == (text, [])
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "See <tool_call> tag",
+        "Close </tool_call> tag",
+        "Example: <tool_call>foo</tool_call>",
+    ],
+)
+def test_nemotron_parameter_may_contain_literal_tool_call_tags(payload):
+    from cwtrain.integrations.gym_tool_calls import parse_tool_calls
+
+    text = (
+        "Writing.\n<tool_call>\n<function=write_file>\n<parameter=content>\n"
+        f"{payload}\n</parameter>\n</function>\n</tool_call>\n"
+    )
+    content, calls = parse_tool_calls(text)
+
+    assert content == "Writing."
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "write_file"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"content": payload}
+
+
+def test_glm_unknown_tool_names_remain_text_when_tools_provided():
+    from cwtrain.integrations.gym_tool_calls import parse_tool_calls
+
+    tools = [
+        {"type": "function", "function": {"name": "search"}},
+        {"type": "function", "function": {"name": "done"}},
+    ]
+    assert parse_tool_calls("<tool_call>example</tool_call>", tools) == (
+        "<tool_call>example</tool_call>",
+        [],
+    )
+    assert parse_tool_calls(
+        "<tool_call>unknown<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>",
+        tools,
+    ) == (
+        "<tool_call>unknown<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>",
+        [],
+    )
+    content, calls = parse_tool_calls("<tool_call>done</tool_call>", tools)
+    assert content == ""
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "done"
+    assert json.loads(calls[0]["function"]["arguments"]) == {}
 
 
 def test_leading_literal_tool_call_tag_does_not_swallow_valid_call():
