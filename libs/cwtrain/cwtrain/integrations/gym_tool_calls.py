@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-PackageName: inference-cookbook
 
-"""Tool calls for Gym's ``vllm_model`` from the Qwen3-coder XML text the Nemotron 3 models write.
+"""Tool calls for Gym's ``vllm_model`` from Nemotron and GLM XML text.
 
-A deployment without a tool-call parser returns the model's
-``<tool_call><function=name><parameter=key>value</parameter></function></tool_call>`` text as the
-message content, so Gym's agents see no tool call. ``install`` copies this file into Gym's
+Nemotron uses Qwen3-coder's ``<function=name><parameter=key>value</parameter></function>``;
+GLM uses ``name<arg_key>key</arg_key><arg_value>value</arg_value>``. Both wrap each call in
+``<tool_call>`` tags. A deployment without a tool-call parser returns that text as the message
+content, so Gym's agents see no tool call. ``install`` copies this file into Gym's
 ``vllm_model`` directory as ``cwtrain_tool_app.py``. A model server whose ``entrypoint`` is that
 file parses the text into the message's ``tool_calls``. The copy runs in the model server's own
 venv, which has no cwtrain, so this module imports only the standard library at module scope.
@@ -22,8 +23,21 @@ from typing import Any
 
 MODEL_DIR = Path("responses_api_models") / "vllm_model"
 ENTRYPOINT = "cwtrain_tool_app.py"
-_TOOL_CALL = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.S)
+_QWEN_CALL = (
+    r"<tool_call>\s*<function=(?P<qwen_name>[^>\n]+)>(?P<qwen_body>.*?)</function>\s*</tool_call>"
+)
 _PARAMETER = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
+_GLM_ARGUMENT_PATTERN = (
+    r"<arg_key>([^<>]+)</arg_key>\s*<arg_value>"
+    r"((?:(?!</?(?:tool_call|arg_key|arg_value)\b).)*)"
+    r"</arg_value>\s*"
+)
+_GLM_ARGUMENT = re.compile(_GLM_ARGUMENT_PATTERN, re.S)
+_GLM_CALL = (
+    r"<tool_call>\s*(?P<glm_name>[A-Za-z_][A-Za-z0-9_.-]*)\s*"
+    rf"(?P<glm_args>(?:{_GLM_ARGUMENT_PATTERN})*)</tool_call>"
+)
+_TOOL_CALL = re.compile(rf"{_QWEN_CALL}|{_GLM_CALL}", re.S)
 
 
 def _argument(value: str, schema: dict | None) -> Any:
@@ -37,19 +51,31 @@ def _argument(value: str, schema: dict | None) -> Any:
 
 
 def parse_tool_calls(text: str, tools: list | None = None) -> tuple[str, list[dict]]:
-    """Split generated text into its content and its Qwen3-coder XML tool calls."""
+    """Split generated text into its content and complete Nemotron or GLM tool calls."""
     schemas = {}
     for tool in tools or []:
         function = tool.get("function", tool)
-        schemas[function.get("name")] = (function.get("parameters") or {}).get("properties") or {}
+        if tool_name := function.get("name"):
+            schemas[tool_name] = (function.get("parameters") or {}).get("properties") or {}
     calls = []
+    first_call = None
     for match in _TOOL_CALL.finditer(text):
-        name = match.group(1).strip()
+        if match.group("qwen_name") is not None:
+            name = match.group("qwen_name").strip()
+            pairs = _PARAMETER.findall(match.group("qwen_body"))
+        else:
+            name = match.group("glm_name")
+            if schemas and name not in schemas:
+                continue
+            pairs = _GLM_ARGUMENT.findall(match.group("glm_args"))
+            if any(not key.strip() for key, _ in pairs):
+                continue
         properties = schemas.get(name, {})
         arguments = {
-            key.strip(): _argument(value, properties.get(key.strip()))
-            for key, value in _PARAMETER.findall(match.group(2))
+            key.strip(): _argument(value, properties.get(key.strip())) for key, value in pairs
         }
+        if first_call is None:
+            first_call = match.start()
         calls.append(
             {
                 "id": f"call_{uuid.uuid4().hex[:24]}",
@@ -59,7 +85,7 @@ def parse_tool_calls(text: str, tools: list | None = None) -> tuple[str, list[di
         )
     if not calls:
         return text, []
-    return text[: text.index("<tool_call>")].rstrip(), calls
+    return text[:first_call].rstrip(), calls
 
 
 def with_tool_calls(response: dict, tools: list | None = None) -> dict:
