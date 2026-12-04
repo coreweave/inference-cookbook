@@ -1,0 +1,23 @@
+--- a/miles/utils/workers/ray_worker_manager.py
++++ b/miles/utils/workers/ray_worker_manager.py
+@@ -423,9 +423,9 @@
+ 
+         try:
+             ray.kill(self.actor_handle)
+-            logger.info(f"Killed actor at {self=}")
++            logger.info("Killed actor %s", self.name)
+         except Exception as e:
+-            logger.warning(f"Failed to kill actor at {self=} ({e})")
++            logger.warning("Failed to kill actor %s (%s)", self.name, e)
+ 
+     async def _shutdown_gracefully(self) -> None:
+         pass
+@@ -481,7 +481,7 @@
+         try:
+             await asyncio.wait_for(self.actor_handle.shutdown.remote(), timeout=_SHUTDOWN_TIMEOUT)
+         except Exception as e:
+-            logger.warning(f"Graceful shutdown of {self=} failed ({e})")
++            logger.warning("Graceful shutdown of %s failed (%s)", self.name, e)
+ 
+ 
+ @dataclass
