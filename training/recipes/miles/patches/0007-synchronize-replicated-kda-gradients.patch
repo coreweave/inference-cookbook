@@ -1,0 +1,14 @@
+--- a/miles_plugins/models/glm5_next/kda.py
++++ b/miles_plugins/models/glm5_next/kda.py
+@@ -61,6 +61,11 @@
+         self.dt_bias = mark_keep_in_fp32(nn.Parameter(torch.zeros(self.projection_size, dtype=torch.float32)))
+         self.o_norm = FusedRMSNormGated(head_dim, eps=rms_norm_eps, activation="sigmoid")
+         self.o_proj = nn.Linear(self.projection_size, hidden_size, bias=False)
++
++        # These parameters see the full duplicated TP computation. Average their
++        # gradients before clipping/Adam so numerical variation cannot split replicas.
++        for parameter in self.parameters():
++            parameter.average_gradients_across_tp_domain = True
+ 
+     def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor):
+         cp_context = build_gdn_cp_context(self, cu_seqlens, hidden_states.device)
