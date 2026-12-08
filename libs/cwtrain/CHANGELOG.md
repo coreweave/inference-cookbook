@@ -3,7 +3,7 @@
 The major changes in each `cwtrain` release. A version's section is also its release notes on
 GitHub. Versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 1.0.4 - 2026-12-07
 
 - **GLM tool-call parsing:** `cwtrain.integrations.gym_tool_calls` now parses complete GLM
   `<tool_call>name<arg_key>...</arg_key><arg_value>...</arg_value></tool_call>` calls into
