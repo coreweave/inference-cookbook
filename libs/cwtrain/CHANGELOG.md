@@ -3,12 +3,13 @@
 The major changes in each `cwtrain` release. A version's section is also its release notes on
 GitHub. Versions follow [Semantic Versioning](https://semver.org/).
 
-## 1.0.4 - 2026-12-07
+## 1.0.5 - 2026-12-08
 
 - **GLM tool-call parsing:** `cwtrain.integrations.gym_tool_calls` now parses complete GLM
   `<tool_call>name<arg_key>...</arg_key><arg_value>...</arg_value></tool_call>` calls into
   structured `tool_calls` with schema-aware argument types while preserving Nemotron/Qwen3-coder
   XML parsing and keeping incomplete or malformed calls as plain text.
+- **No 1.0.4:** version 1.0.4 was never published to PyPI. This release has its changes.
 
 ## 1.0.3 - 2026-11-19
 
