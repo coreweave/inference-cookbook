@@ -1,13 +1,17 @@
 # Can Nemotron finish in three turns?
 
+[![Open in Molab](https://marimo.io/molab-shield.svg)](https://molab.marimo.io/github/coreweave/inference-cookbook/blob/bbc4c7b93f9f353fb529a7f051295fa3025ac982/workshops/agent-harness/nemotron_harness.py)
+
+Click **Open in Molab**, then **Fork** to save an editable copy in your workspace.
+
 A 30-minute AI engineering workshop. Run [Nemotron 3.5 Lightning on Forge Serverless](https://forge.coreweave.com/wandb/inference/coreweave/cw_nvidia_Nemotron-3.5-Lightning-30B-A3B)
 and change the harness around it. The fictional pages, grader and charts run on CPU.
 No Dedicated Inference deployment, model download or search API is needed.
 
 ## Before class
 
-1. Import [nemotron_harness.py](nemotron_harness.py) into [Molab](https://molab.marimo.io/)
-   using **Import notebook**. Each student should have their own copy. Keep GPU set to None.
+1. Open your copy and keep GPU set to **None**. If the preview is unavailable,
+   download [nemotron_harness.py](nemotron_harness.py) and use **Import notebook** in [Molab](https://molab.marimo.io/).
 2. For live inference, each student needs a [Forge key](https://forge.coreweave.com/authorize)
    and inference quota. Set `WANDB_API_KEY` privately in the runtime or use the
    masked field below the live code cell. Press Enter before clicking **Run agent**. Never put a key in
