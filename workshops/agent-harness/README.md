@@ -1,6 +1,6 @@
 # Can Nemotron finish in three turns?
 
-[![Open in Molab](https://marimo.io/molab-shield.svg)](https://molab.marimo.io/github/coreweave/inference-cookbook/blob/bbc4c7b93f9f353fb529a7f051295fa3025ac982/workshops/agent-harness/nemotron_harness.py)
+[![Open in Molab](https://marimo.io/molab-shield.svg)](https://molab.marimo.io/github/coreweave/inference-cookbook/blob/main/workshops/agent-harness/nemotron_harness.py)
 
 Click **Open in Molab**, then **Fork** to save an editable copy in your workspace.
 
