@@ -84,7 +84,12 @@ class MemoryS3:
 
 def mailbox():
     return laptop.Mailbox(
-        MemoryS3(), "test-bucket", "test-run", session="session-a", timeout=2, poll_interval=0.001
+        MemoryS3(),
+        "test-bucket",
+        "test-run",
+        session="session-a",
+        timeout=2,
+        poll_interval=0.001,
     )
 
 
@@ -107,6 +112,7 @@ def worker(box, *, empty=False, fail_upload_once=False, fail_train=False):
         name=box.run_id,
         step=0,
         pending=None,
+        deltas=[],
         failed=False,
         last_identity=f"{box.run_id}-v000000",
     )
@@ -137,7 +143,9 @@ def worker(box, *, empty=False, fail_upload_once=False, fail_train=False):
             "weight_map": {"weight": "model.safetensors"},
         }
         s3.put_object(
-            Bucket=bucket, Key=f"{path_prefix}/{identity}/model.safetensors", Body=b"weights"
+            Bucket=bucket,
+            Key=f"{path_prefix}/{identity}/model.safetensors",
+            Body=b"weights",
         )
         s3.put_object(
             Bucket=bucket,
@@ -149,12 +157,14 @@ def worker(box, *, empty=False, fail_upload_once=False, fail_train=False):
         assert session == box.session
         box.put(relative, **fields)
 
-    async def sample_remote(tasks, *, base_url, model, token):
-        assert base_url == "https://gateway.example/v1"
+    async def sample_remote(tasks, *, base_url, model, token, probe=False):
+        assert base_url == "https://test.gw.cwinference.com/v1"
         assert model == box.run_id
         assert token == "wandb-test-key"
         calls.sample += 1
-        return [[{"ids": [2], "logprobs": [-0.5], "text": "42"}] * 4] * 8
+        if probe:
+            return [[{"ids": [2], "logprobs": [-float(calls.sample)], "text": "42"}]]
+        return [[{"ids": [2], "logprobs": [-0.5], "text": "42"}] * 4] * 4
 
     args = dict(
         PREFIX=box.prefix,
@@ -162,7 +172,7 @@ def worker(box, *, empty=False, fail_upload_once=False, fail_train=False):
         check_message=lambda m, s, step=None: box.check(m, step),
         export_delta=export_delta,
         inspect_snapshot=lambda *a, **k: object(),
-        make_prompts=lambda step: [{"prompt_ids": [1], "answer": 42}] * 8,
+        make_prompts=lambda step: [{"prompt_ids": [1], "answer": 42}] * 4,
         os=SimpleNamespace(environ={"WANDB_API_KEY": "wandb-test-key"}),
         sample_remote=sample_remote,
         put_message=put,
@@ -182,7 +192,7 @@ def request(box, step=1, previous=None):
         f"requests/{step:06d}.json",
         step=step,
         previous_identity=previous or f"{box.run_id}-v000000",
-        rollout_base_url="https://gateway.example/v1",
+        rollout_base_url="https://test.gw.cwinference.com/v1",
         model=box.run_id,
     )
 
@@ -342,13 +352,17 @@ def test_cleanup_preserves_reused_gateway_and_waits_for_deployment(
 
     events = []
     monkeypatch.setattr(
-        lifecycle, "delete_deployment", lambda c, ident: events.append(("deployment", ident))
+        lifecycle,
+        "delete_deployment",
+        lambda c, ident: events.append(("deployment", ident)),
     )
     monkeypatch.setattr(
         lifecycle, "delete_gateway", lambda c, ident: events.append(("gateway", ident))
     )
     state = dict(
-        deployment_id="owned-deployment", gateway_id="gateway", created_gateway=owned_gateway
+        deployment_id="owned-deployment",
+        gateway_id="gateway",
+        created_gateway=owned_gateway,
     )
     path = tmp_path / "state.json"
     laptop.cleanup(object(), state, path)
@@ -385,9 +399,10 @@ def test_gateway_create_id_is_recoverable_after_request_timeout(tmp_path):
 @pytest.mark.parametrize(
     "endpoint",
     [
-        "http://gateway.example/v1",
-        "https://user:pass@gateway.example/v1",
-        "https://gateway.example/v1?key=x",
+        "http://test.gw.cwinference.com/v1",
+        "https://user:pass@test.gw.cwinference.com/v1",
+        "https://test.gw.cwinference.com/v1?key=x",
+        "https://example.com/v1",
     ],
 )
 def test_invalid_rollout_endpoint_is_rejected_before_sampling(endpoint):
@@ -456,7 +471,10 @@ def test_wandb_charts_use_verified_steps_and_allowlisted_metrics():
     assert payload["charts/stage_seconds"]["keys"] == ["sample", "train", "hotload"]
     assert "train/logprob_gap" not in payload and "train/grad_norm" not in payload
     assert "do-not-log" not in repr(payload) and "private-rollout" not in repr(payload)
-    assert run.summary == {"completed_steps": 2, "last_served_identity": "test-run-v000002"}
+    assert run.summary == {
+        "completed_steps": 2,
+        "last_served_identity": "test-run-v000002",
+    }
     tracker.finish(0)
     assert len(run.logged[-1][0]["tables/verified_steps"]["data"]) == 2
     assert run.exit_codes == [0]
@@ -491,7 +509,13 @@ def test_wandb_real_sdk_offline_recording(tmp_path, monkeypatch):
             1,
             "offline-test-v000001",
             dict(
-                reward=0.5, loss=0.1, changed_mb=100, wire_mb=10, sample_s=2, train_s=1, hotload_s=3
+                reward=0.5,
+                loss=0.1,
+                changed_mb=100,
+                wire_mb=10,
+                sample_s=2,
+                train_s=1,
+                hotload_s=3,
             ),
             empty=False,
         )
@@ -517,7 +541,10 @@ def test_tutorial_target_counts_acknowledged_steps_across_cell_reruns():
     assert isinstance(cell.body[0], ast.Assign)
     cell.body[0].value = ast.Constant(2)
     scope = {}
-    exec(compile(ast.fix_missing_locations(ast.Module([cell], [])), "tutorial", "exec"), scope)
+    exec(
+        compile(ast.fix_missing_locations(ast.Module([cell], [])), "tutorial", "exec"),
+        scope,
+    )
 
     class Paused(Exception):
         pass
@@ -561,3 +588,168 @@ def test_tutorial_target_counts_acknowledged_steps_across_cell_reruns():
     assert list(history) == [1, 2]
     asyncio.run(scope["_"](**args))
     assert completed == [1, 2]
+
+
+def test_bf16_deployment_defaults(tmp_path, monkeypatch):
+    from cwtrain.infra import lifecycle
+
+    monkeypatch.setattr(lifecycle, "wait_for_gateway", lambda *a, **kw: None)
+    monkeypatch.setattr(lifecycle, "wait_for_deployment", lambda *a, **kw: None)
+    deployments = []
+    client = SimpleNamespace(create_gateway=lambda spec: None, create_deployment=deployments.append)
+    box = mailbox()
+    args = laptop.parser().parse_args(["--run-id", box.run_id])
+    laptop.create_deployment(client, box, args, {}, tmp_path / "state.json")
+    (spec,) = deployments
+    assert args.steps == 1
+    assert spec["resources"] == {"gpuCount": 1, "instanceType": "gd-8xh100ib-i128"}
+    assert spec["autoscaling"]["capacityClasses"] == ["CAPACITY_CLASS_RESERVED"]
+    assert spec["model"]["path"] == f"{box.prefix}/hotload/test-run-v000000"
+    assert spec["runtime"]["engineConfig"] == {
+        "gpu-memory-utilization": "0.815",
+        "max-model-len": "1024",
+        "max-num-batched-tokens": "1024",
+        "max-num-seqs": "4",
+        "enforce-eager": "",
+    }
+    assert spec["runtime"]["engineEnv"]["MX_REFIT_DELTA_SURGICAL"] == "false"
+    assert spec["runtime"]["version"] == "0.34.0+crwv.2.2.0-b23"
+
+
+def test_final_probe_after_verified_ack():
+    box = mailbox()
+    process, state, calls = worker(box)
+    request(box)
+    message = box.read("requests/000001.json")
+    box.s3.objects[f"{box.prefix}/requests/000001.json"] = json.dumps(
+        {**message, "probe": True}
+    ).encode()
+    with ThreadPoolExecutor() as executor:
+        future = executor.submit(process)
+        identity = laptop.finish_step(box, Loader(box), 1, state.last_identity)
+        metrics = future.result(timeout=4)
+    assert box.read("control/probe.json")["identity"] == identity
+    assert box.s3.events[-2:] == [
+        f"{box.prefix}/acks/000001.json",
+        f"{box.prefix}/control/probe.json",
+    ]
+    assert calls.sample == 3 and calls.train == 1
+    assert metrics["first_logprob_before"] == -1
+    assert metrics["first_logprob_after"] == -3
+    assert metrics["same_tokens"]
+
+
+def notebook_cell(definition):
+    tree = ast.parse((ROOT / "hotload_notebook.py").read_text())
+    cell = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef)
+        and any(getattr(c, "name", None) == definition for c in n.body)
+    )
+    cell.decorator_list = []
+    scope = {}
+    exec(compile(ast.Module([cell], []), "hotload_notebook.py", "exec"), scope)
+    return scope["_"]
+
+
+def test_bf16_training_and_gradient_release():
+    import random
+
+    torch = pytest.importorskip("torch")
+    (update,) = notebook_cell("FactoredUpdate")(torch)
+    (reward,) = notebook_cell("reward")(__import__("re"))
+    assert reward(r"\boxed{42}", 42, 12) == pytest.approx(1.038)
+    assert reward("42", 42, 12) == pytest.approx(-0.012)
+
+    class Tiny(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embedding = torch.nn.Embedding(9, 8, dtype=torch.bfloat16)
+            self.head = torch.nn.Linear(8, 9, dtype=torch.bfloat16)
+
+        def forward(self, input_ids, **kw):
+            return SimpleNamespace(logits=self.head(self.embedding(input_ids)))
+
+    model = Tiny()
+    run = SimpleNamespace(model=model, opt=update(model))
+    _, _, train = notebook_cell("train_step")("cpu", asyncio, random, reward, run, torch)
+    good = dict(ids=[3, 4], text=r"\boxed{42}", logprobs=[-1.0, -2.0])
+    wrong = dict(ids=[5], text=r"\boxed{43}", logprobs=[-1.0])
+    batch = dict(tasks=[dict(prompt_ids=[1, 2], answer=42)] * 4, groups=[[good, wrong] * 2] * 4)
+    for step in (1, 2):
+        metrics = train(batch)
+        assert metrics["trained"] and metrics["grad_norm"] > 0 and metrics["mixed_groups"] == 4
+        assert metrics["correct"] == 8 and metrics["response_tokens"] == 24
+        assert run.opt.step == step and all(p.grad is None for p in model.parameters())
+    assert not train(dict(batch, groups=[[good] * 4] * 4))["trained"]
+    assert run.opt.step == 2
+
+
+def test_bf16_expert_delta_chain(tmp_path):
+    import re
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from cwtrain.hotload import WeightMirror, inspect_snapshot
+    from safetensors.torch import load_file, save_file
+
+    _, prepare, key = notebook_cell("prepare_base")(json, re, torch)
+    base = tmp_path / "base"
+    base.mkdir()
+    expert = "backbone.layers.1.mixer.experts.1.up_proj.weight"
+    norm = "backbone.norm_f.weight"
+    data = {
+        expert: torch.ones((2, 2), dtype=torch.bfloat16),
+        norm: torch.ones(2, dtype=torch.bfloat16),
+    }
+    save_file(data, base / "model.safetensors")
+    (base / "config.json").write_text(
+        json.dumps(dict(architectures=["NemotronHForCausalLM"], mtp_layers_block_type="a"))
+    )
+    (base / "model.safetensors.index.json").write_text(
+        json.dumps(
+            dict(
+                weight_map={
+                    expert: "model.safetensors",
+                    norm: "model.safetensors",
+                    "mtp.skip": "excluded.safetensors",
+                }
+            )
+        )
+    )
+    assert prepare(base) == 2
+    assert "mtp_layers_block_type" not in json.loads((base / "config.json").read_text())
+    assert inspect_snapshot(base).index_metadata["total_size"] == 12
+    assert key(expert) == ("model.layers.1.mixer.experts.up", 1)
+    mirror = WeightMirror.create(base, tmp_path / "mirror", version="demo-v000000")
+    params = {
+        key(expert)[0]: torch.stack([data[expert], data[expert]]),
+        key(norm)[0]: data[norm].clone(),
+    }
+    run = SimpleNamespace(
+        work=tmp_path,
+        base=base,
+        name="demo",
+        tensor_count=2,
+        model=SimpleNamespace(state_dict=lambda: params),
+        last_identity="demo-v000000",
+        deltas=[],
+    )
+    (export,) = notebook_cell("export_delta")(SimpleNamespace, json, run, time, torch, key)
+    for step in (1, 2, 3):
+        params[key(expert)[0]][1].add_(1)
+        if step == 2:
+            params[key(norm)[0]].mul_(2)
+        delta, stats, metrics = export(step)
+        assert not stats.is_empty and metrics["experts_changed"] == 1
+        assert metrics["verified"] == (2 if step == 2 else 1)
+        report = mirror.apply_delta(delta)
+        assert report.base_version == run.last_identity
+        run.last_identity = report.version
+        run.deltas.append(delta / "delta.safetensors")
+        rebuilt = load_file(mirror.root / "model.safetensors")
+        assert torch.equal(rebuilt[expert], params[key(expert)[0]][1])
+        assert torch.equal(rebuilt[norm], params[key(norm)[0]])
+    assert export(4)[1].is_empty
+    assert torch.equal(load_file(base / "model.safetensors")[expert], data[expert])

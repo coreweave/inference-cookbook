@@ -5,7 +5,7 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
-#     "cwtrain>=1.0.3,<2",
+#     "cwtrain==1.0.5",
 # ]
 # ///
 
@@ -33,8 +33,8 @@ import uuid
 from pathlib import Path
 
 LOG = logging.getLogger("hotload-laptop")
-MODEL = "Qwen/Qwen3-0.6B"
-REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"
+MODEL = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
+REVISION = "a9904d24bcc1d289a1950fa9d2b978c47cf903b9"
 
 
 def validate_run_id(value):
@@ -74,7 +74,10 @@ class Mailbox:
         try:
             response = self.s3.get_object(Bucket=self.bucket, Key=f"{self.prefix}/{relative}")
         except Exception as exc:
-            if getattr(exc, "response", {}).get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+            if getattr(exc, "response", {}).get("Error", {}).get("Code") in (
+                "NoSuchKey",
+                "404",
+            ):
                 return None
             raise
         with response["Body"] as body:
@@ -92,7 +95,12 @@ class Mailbox:
     def put(self, relative, **fields):
         if not self.session:
             raise ValueError("wait for the trainer's ready marker first")
-        message = {"schema": 1, "run_id": self.run_id, "session": self.session, **fields}
+        message = {
+            "schema": 1,
+            "run_id": self.run_id,
+            "session": self.session,
+            **fields,
+        }
         self.s3.put_object(
             Bucket=self.bucket,
             Key=f"{self.prefix}/{relative}",
@@ -161,7 +169,8 @@ def accept_result(mailbox, result, step, previous_identity):
             if not isinstance(shard, str) or "/" in shard or not shard.endswith(".safetensors"):
                 raise ValueError("invalid snapshot shard name")
             mailbox.s3.head_object(
-                Bucket=mailbox.bucket, Key=f"{mailbox.prefix}/hotload/{expected}/{shard}"
+                Bucket=mailbox.bucket,
+                Key=f"{mailbox.prefix}/hotload/{expected}/{shard}",
             )
     return expected
 
@@ -235,7 +244,7 @@ def create_deployment(client, mailbox, args, state, state_path):
     lifecycle.wait_for_gateway(client, state["gateway_id"], timeout=args.timeout)
     state["deployment_id"] = str(uuid.uuid4())
     save_state(state_path, state)
-    autoscaling = {"min": 1, "max": 1, "concurrency": 64}
+    autoscaling = {"min": 1, "max": 1, "concurrency": 16}
     if args.capacity_class:
         autoscaling["capacityClasses"] = [
             f"CAPACITY_CLASS_{args.capacity_class.upper().replace('-', '_')}"
@@ -248,13 +257,24 @@ def create_deployment(client, mailbox, args, state, state_path):
             "runtime": {
                 "engine": "dynamo-vllm",
                 "version": args.runtime,
-                "engineConfig": {"max-model-len": "4096", "gpu-memory-utilization": "0.80"},
+                # Leave room for BF16 refits on a single 80 GiB H100.
+                "engineConfig": {
+                    "max-model-len": "1024",
+                    "gpu-memory-utilization": "0.815",
+                    "max-num-seqs": "4",
+                    "max-num-batched-tokens": "1024",
+                    "enforce-eager": "",
+                },
+                "engineEnv": {
+                    "MX_REFIT_DELTA_SURGICAL": "false",
+                    "MX_REFIT_FULL_STREAMING": "false",
+                },
             },
             "resources": {"instanceType": args.instance_type, "gpuCount": 1},
             "model": {
                 "name": args.run_id,
                 "bucket": args.bucket,
-                "path": f"{mailbox.prefix}/models/base",
+                "path": f"{mailbox.prefix}/hotload/{mailbox.run_id}-v000000",
             },
             "autoscaling": autoscaling,
             "traffic": {"weight": 100},
@@ -278,7 +298,12 @@ def configure_cwic(state_dir, zone):
         f"[default]\nregion = {zone.upper()}\n"
         f"credential_process = {shlex.quote(binary)} auth accesskey api-token\n"
     )
-    for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
+    for key in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_PROFILE",
+    ):
         os.environ.pop(key, None)
     os.environ.update(
         AWS_CONFIG_FILE=str(config.resolve()),
@@ -294,18 +319,30 @@ def parser():
     p.add_argument("--run-id", required=True, type=_run_id_argument)
     p.add_argument("--bucket", default=os.environ.get("CWTRAIN_BUCKET"))
     p.add_argument("--zone", default=os.environ.get("AWS_REGION", "US-EAST-02A"))
-    p.add_argument("--prefix-root", default="cwtrain-molab", help="S3 prefix before the run ID")
+    p.add_argument(
+        "--prefix-root", default="cookbook/cwtrain-molab", help="S3 prefix before the run ID"
+    )
     p.add_argument("--region", default=os.environ.get("CWTRAIN_REGION", "US-WEST-04A"))
-    p.add_argument("--instance-type", default=os.environ.get("CWTRAIN_INSTANCE_TYPE", "h100-2x"))
+    p.add_argument(
+        "--instance-type",
+        default=os.environ.get("CWTRAIN_INSTANCE_TYPE", "gd-8xh100ib-i128"),
+    )
     p.add_argument(
         "--capacity-class",
+        default="reserved",
         choices=("on-demand", "reserved"),
         help="restrict the deployment to one capacity class",
     )
-    p.add_argument("--runtime", default=os.environ.get("CWTRAIN_RUNTIME_VERSION", "0.32.0+crwv.5"))
-    p.add_argument("--steps", type=int, choices=range(1, 11), default=3)
     p.add_argument(
-        "--timeout", type=float, default=1800, help="seconds per deployment or mailbox wait"
+        "--runtime",
+        default=os.environ.get("CWTRAIN_RUNTIME_VERSION", "0.34.0+crwv.2.2.0-b23"),
+    )
+    p.add_argument("--steps", type=int, choices=range(1, 11), default=1)
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=1800,
+        help="seconds per deployment or mailbox wait",
     )
     p.add_argument("--storage-auth", choices=("aws", "cwic"), default="aws")
     p.add_argument("--state-dir", type=Path, default=Path(".cwtrain-laptop"))
@@ -367,9 +404,17 @@ def main(argv=None):
         if not re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", args.prefix_root):
             raise ValueError("Use a slash-separated prefix such as cookbook/cwtrain-molab")
         mailbox = Mailbox(
-            s3, args.bucket, args.run_id, prefix_root=args.prefix_root, timeout=args.timeout
+            s3,
+            args.bucket,
+            args.run_id,
+            prefix_root=args.prefix_root,
+            timeout=args.timeout,
         )
-        LOG.info("waiting for Molab to upload s3://%s/%s/ready.json", args.bucket, mailbox.prefix)
+        LOG.info(
+            "waiting for Molab to upload s3://%s/%s/ready.json",
+            args.bucket,
+            mailbox.prefix,
+        )
         ready = mailbox.ready()
         state = dict(
             run_id=args.run_id,
@@ -382,15 +427,18 @@ def main(argv=None):
         )
         save_state(state_path, state)
         try:
+            LOG.info("Creating the BF16 deployment on one H100. Startup can take several minutes.")
             deployment = create_deployment(client, mailbox, args, state, state_path)
             endpoints = lifecycle.endpoints(client, deployment)
             if not endpoints:
                 raise RuntimeError("ready deployment has no gateway endpoint")
-            loader = HotLoader(client, deployment.id, poll_interval=2, timeout=args.timeout)
+            loader = HotLoader(client, deployment.id, s3=s3, poll_interval=1, timeout=args.timeout)
             identity = ready["root_identity"]
+            LOG.info("Installing the full base snapshot %s", identity)
             root = loader.trigger(identity)
             loader.wait(root.id)
             loader.verify_served(root.id, identity)
+            LOG.info("Verified %s. Run the training cell in Molab.", identity)
             for step in range(1, args.steps + 1):
                 started = time.monotonic()
                 mailbox.put(
@@ -399,10 +447,16 @@ def main(argv=None):
                     previous_identity=identity,
                     rollout_base_url=lifecycle.rollout_base_url(endpoints[0]),
                     model=deployment.model_name,
+                    probe=step == args.steps,
                 )
                 identity = finish_step(mailbox, loader, step, identity, step_started=started)
                 state.update(step=step, identity=identity)
                 save_state(state_path, state)
+            # Keep the gateway alive until the notebook tests the final served version.
+            probe = mailbox.wait("control/probe.json", args.steps)
+            if probe.get("identity") != identity:
+                raise ValueError("probe used an unexpected served identity")
+            LOG.info("Molab confirmed a follow-up completion on %s", identity)
             mailbox.put("control/done.json", step=args.steps, identity=identity)
         except BaseException:
             # Never copy raw API errors (or credentials) into S3 control messages.

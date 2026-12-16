@@ -6,11 +6,13 @@
 # requires-python = ">=3.12"
 # dependencies = [
 #     "marimo>=0.25",
-#     "cwtrain>=1.0.3,<2",
-#     "torch>=2.8",
-#     "transformers>=4.56,<6",
+#     "cwtrain==1.0.5",
+#     "torch==2.11.0",
+#     "transformers==5.20.1",
 #     "safetensors>=0.5",
-#     "huggingface-hub>=0.34",
+#     "huggingface-hub>=1.0",
+#     "numpy>=1.24",
+#     "zstandard>=0.21",
 #     "altair>=5",
 #     "pandas>=2",
 #     "wandb>=0.19,<1",
@@ -32,7 +34,7 @@ import marimo
 __generated_with = "0.25.2"
 app = marimo.App(
     width="medium",
-    app_title="Reinforcement Learning with Hot-Load APIs on CoreWeave Forge",
+    app_title="Reinforcement Learning with Nemotron and the Hot-Load API on CoreWeave Forge",
 )
 
 
@@ -44,6 +46,7 @@ def _():
     import random
     import re
     import shutil
+    import tempfile
     import time
     import uuid
     from pathlib import Path
@@ -61,6 +64,7 @@ def _():
         random,
         re,
         shutil,
+        tempfile,
         time,
         uuid,
     )
@@ -69,7 +73,7 @@ def _():
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    # Reinforcement Learning with Hot-Load APIs on CoreWeave Forge
+    # Reinforcement Learning with Nemotron and the Hot-Load API on CoreWeave Forge
 
     **Train in Molab and hot-load each weight update into Dedicated Inference so the next
     rollouts use the latest policy.**
@@ -79,8 +83,12 @@ def _(mo):
     run on different GPUs. A **hot-load** lets that service use updated weights without
     creating a new deployment for every training step.
 
-    We will train Qwen3-0.6B on small arithmetic tasks with GRPO. The goal is to understand
-    the weight-update loop, rather than to build a strong math model in a few steps.
+    We will update **Nemotron 3.5 Lightning 30B-A3B** in BF16. This mixture-of-experts model
+    routes each token through a subset of its weights. The full model still needs about 59 GiB.
+    We use four arithmetic questions so you can inspect the rewards without a search API.
+
+    **Challenge** · If a 63 GB model produces a 128 MB update, which takes longer, training,
+    exporting the delta, or installing it? Make a prediction and check the stage chart.
 
     **Your route through the tutorial**
 
@@ -129,10 +137,10 @@ def _(mo):
             mo.md("## Where does each part run?"),
             mo.mermaid("""
         flowchart TB
-            M["Molab - training GPU<br/>Sample, score, train<br/>Native training charts"]
+            M["Molab - RTX Pro 6000<br/>Sample, score, train<br/>Native training charts"]
             L["Laptop - CPU<br/>Create and delete deployment<br/>Trigger, wait, verify"]
             S[("CAIOS / S3<br/>Weights and step messages")]
-            F["CoreWeave Forge - inference GPU<br/>Gateway and serving replicas"]
+            F["CoreWeave Forge - one H100<br/>Gateway and one replica"]
             M <-->|Rollouts: W and B key| F
             M -->|Upload weights| S
             S -->|Read weights| F
@@ -160,9 +168,9 @@ def _(mo):
     A **snapshot** is a versioned set of weight files. The first snapshot contains full weights.
     Later snapshots can hold a **delta**: the byte changes relative to the previous snapshot.
 
-    cwtrain uses XOR to encode those changes and Zstandard to compress them. It keeps a
-    **weight mirror**, a local copy of the serving weights, and checks that each delta rebuilds
-    the expected bytes. The real serving weights below use bf16.
+    We use XOR to encode changes and Zstandard to compress them. We keep the original
+    BF16 checkpoint and each verified delta. To rebuild the latest serving weights,
+    apply the deltas in order, one tensor at a time.
 
     Run this tiny example first. It uses ordinary bytes so you can see the XOR operation.
     **Before running:** what will happen if you change the base used to rebuild the weights?
@@ -186,7 +194,7 @@ def _():
     demo_wrong_base = bytes([11, 20, 30, 40])
     print(
         "Wrong base matches:",
-        bytes(a ^ b for a, b in zip(demo_wrong_base, demo_delta)) == demo_updated,
+        bytes(a ^ b for a, b in zip(demo_wrong_base, demo_delta, strict=True)) == demo_updated,
     )
     return
 
@@ -214,7 +222,10 @@ def _():
     replica_versions = ["B", "A"]
     safe_to_sample = all(version == requested_version for version in replica_versions)
     print("Replica versions:", replica_versions)
-    print("Next action:", "Sample from B" if safe_to_sample else "Wait; a replica still serves A")
+    print(
+        "Next action:",
+        "Sample from B" if safe_to_sample else "Wait; a replica still serves A",
+    )
     return
 
 
@@ -226,7 +237,7 @@ def _(mo, os):
     _gpu = (
         torch.cuda.get_device_properties(0).name
         if DEVICE == "cuda"
-        else "none (CPU training is slow)"
+        else "none (select RTX Pro 6000 for training)"
     )
     mo.md(f"GPU: **{_gpu}** · CPU cores: {os.cpu_count()}")
     return DEVICE, torch
@@ -237,8 +248,10 @@ def _(mo):
     mo.md(r"""
     ## 1 · Set up your Dedicated Inference run
 
-    You need a training GPU in Molab, capacity for a serving GPU in Dedicated Inference,
-    and a CAIOS bucket both programs can access.
+    Use one **RTX Pro 6000 Blackwell** in Molab with at least 65 GiB of free scratch space,
+    one **80 GB H100** on Dedicated Inference, and a CAIOS bucket both programs can access.
+    Allow time for a 63 GB download and upload. Provision before a live workshop. In our test
+    the serving replica took about five minutes to start and two more to load the base.
 
     | Credential | Put it where? | What is it for? |
     | --- | --- | --- |
@@ -276,6 +289,8 @@ def _(mo, os):
 
     {run_id}
 
+    {steps}
+
     {access}
 
     {secret}
@@ -283,16 +298,24 @@ def _(mo, os):
     {session_token}
     """)
         .batch(
-            bucket=mo.ui.text(
-                value=_env("CWTRAIN_BUCKET", "gradient-hotloading"), label="CAIOS bucket"
-            ),
+            bucket=mo.ui.text(value=_env("CWTRAIN_BUCKET", ""), label="CAIOS bucket"),
             zone=mo.ui.text(value=_env("AWS_REGION", "us-east-02a"), label="Bucket zone"),
-            prefix_root=mo.ui.text(value="cwtrain-molab", label="S3 prefix root"),
+            prefix_root=mo.ui.text(value="cookbook/cwtrain-molab", label="S3 prefix root"),
             run_id=mo.ui.text(
-                value=_env("CWTRAIN_RUN_ID", ""), label="Fresh run ID (same as laptop --run-id)"
+                value=_env("CWTRAIN_RUN_ID", ""),
+                label="Fresh run ID (same as laptop --run-id)",
+            ),
+            steps=mo.ui.number(
+                start=1,
+                stop=10,
+                step=1,
+                value=1,
+                label="Training steps (choose before starting the laptop)",
             ),
             access=mo.ui.text(
-                value=_env("AWS_ACCESS_KEY_ID", ""), kind="password", label="S3 access key ID"
+                value=_env("AWS_ACCESS_KEY_ID", ""),
+                kind="password",
+                label="S3 access key ID",
             ),
             secret=mo.ui.text(
                 value=_env("AWS_SECRET_ACCESS_KEY", ""),
@@ -307,16 +330,18 @@ def _(mo, os):
         )
         .form(submit_button_label="Use these settings", bordered=True)
     )
-    settings
+    settings  # noqa: B018 - marimo cell output
     return (settings,)
 
 
 @app.cell(hide_code=True)
-def _(Path, json, mo, re, settings, uuid):
+def _(Path, json, mo, re, settings, tempfile):
     mo.stop(settings.value is None, mo.md("_Submit settings to continue._"))
     cfg = dict(settings.value)
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", cfg["run_id"]):
         raise ValueError("Set a fresh run ID: 1–63 lowercase letters, digits or hyphens.")
+    if not cfg["steps"] or cfg["steps"] != int(cfg["steps"]) or not 1 <= cfg["steps"] <= 10:
+        raise ValueError("Choose a whole number of training steps from 1 to 10.")
     if not cfg["bucket"] or not cfg["zone"]:
         raise ValueError("Bucket and zone are required.")
     if not re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", cfg["prefix_root"]):
@@ -346,15 +371,17 @@ def _(Path, json, mo, re, settings, uuid):
         ),
     )
     PREFIX = f"{cfg['prefix_root']}/{cfg['run_id']}"
-    WORK = Path.home() / "cwtrain-notebook" / cfg["run_id"] / uuid.uuid4().hex
-    WORK.mkdir(parents=True, exist_ok=True)
+    WORK = Path(tempfile.mkdtemp(prefix="nemotron-", dir="/tmp"))
     trainer_cache = {}
 
     def read_message(relative):
         try:
             response = s3.get_object(Bucket=cfg["bucket"], Key=f"{PREFIX}/{relative}")
         except Exception as exc:
-            if getattr(exc, "response", {}).get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+            if getattr(exc, "response", {}).get("Error", {}).get("Code") in (
+                "NoSuchKey",
+                "404",
+            ):
                 return None
             raise
         with response["Body"] as body:
@@ -397,6 +424,9 @@ def _(os):
     import logging
     import math
 
+    MODEL = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
+    REVISION = "a9904d24bcc1d289a1950fa9d2b978c47cf903b9"
+
     LOG = logging.getLogger("hotload-notebook")
 
     WANDB_METRICS = {
@@ -412,7 +442,12 @@ def _(os):
         "verified": "delta/tensors_verified",
         "sample_s": "timing/sample_s",
         "train_s": "timing/train_s",
-        "save_s": "timing/save_s",
+        "correct": "train/correct",
+        "mixed_groups": "train/mixed_groups",
+        "peak_gib": "train/peak_allocated_gib",
+        "response_tokens": "train/response_tokens",
+        "experts_changed": "delta/experts_changed",
+        "probe_s": "timing/probe_s",
         "delta_s": "timing/encode_s",
         "verify_s": "timing/verify_s",
         "upload_s": "timing/upload_s",
@@ -440,13 +475,16 @@ def _(os):
                     value = metrics.get(source)
                     if isinstance(value, (int, float)) and math.isfinite(value):
                         row[target] = int(value) if isinstance(value, bool) else value
-                (changed, wire) = (row.get("delta/changed_mib", 0), row.get("delta/wire_mib", 0))
+                (changed, wire) = (
+                    row.get("delta/changed_mib", 0),
+                    row.get("delta/wire_mib", 0),
+                )
                 if wire > 0:
                     row["delta/compression_ratio"] = changed / wire
                 self.rows.append(row)
                 payload = dict(row)
                 xs = [r["step"] for r in self.rows]
-                if all(("delta/changed_mib" in r and "delta/wire_mib" in r for r in self.rows)):
+                if all("delta/changed_mib" in r and "delta/wire_mib" in r for r in self.rows):
                     payload["charts/delta_size"] = self.sdk.plot.line_series(
                         xs=xs,
                         ys=[
@@ -459,8 +497,15 @@ def _(os):
                     )
                 phases = [
                     key
-                    for key in ("sample", "train", "save", "encode", "verify", "upload", "hotload")
-                    if all((f"timing/{key}_s" in r for r in self.rows))
+                    for key in (
+                        "sample",
+                        "train",
+                        "encode",
+                        "verify",
+                        "upload",
+                        "hotload",
+                    )
+                    if all(f"timing/{key}_s" in r for r in self.rows)
                 ]
                 if phases:
                     payload["charts/stage_seconds"] = self.sdk.plot.line_series(
@@ -520,8 +565,9 @@ def _(os):
             save_code=False,
             settings=wandb.Settings(disable_git=True, disable_code=True, console="off"),
             config={
-                "model": "Qwen/Qwen3-0.6B",
-                "learning_rate": 1e-5,
+                "model": MODEL,
+                "revision": REVISION,
+                "relative_step_size": 1e-5,
                 "training_host": "molab",
                 "management_host": "laptop",
             },
@@ -532,7 +578,7 @@ def _(os):
             wb_run.finish(exit_code=1)
             raise
 
-    return (start_notebook_tracking,)
+    return MODEL, REVISION, start_notebook_tracking
 
 
 @app.cell(hide_code=True)
@@ -557,18 +603,21 @@ def _(mo, os):
             enabled=mo.ui.checkbox(value=True, label="Enable W&B"),
             mode=mo.ui.dropdown(["online", "offline"], value="online", label="W&B mode"),
             project=mo.ui.text(
-                value=os.environ.get("WANDB_PROJECT", "cwtrain-molab"), label="W&B project"
+                value=os.environ.get("WANDB_PROJECT", "cwtrain-molab"),
+                label="W&B project",
             ),
             entity=mo.ui.text(
                 value=os.environ.get("WANDB_ENTITY", ""), label="W&B entity (optional)"
             ),
             api_key=mo.ui.text(
-                value=os.environ.get("WANDB_API_KEY", ""), kind="password", label="W&B API key"
+                value=os.environ.get("WANDB_API_KEY", ""),
+                kind="password",
+                label="W&B API key",
             ),
         )
         .form(submit_button_label="Start or restart W&B run", bordered=True)
     )
-    wandb_settings
+    wandb_settings  # noqa: B018 - marimo cell output
     return (wandb_settings,)
 
 
@@ -588,7 +637,7 @@ def _(mo, wandb_tracker):
         _wb_display = mo.md(f"W&B logging is active. [Open run]({wandb_tracker.run.url}).")
     else:
         _wb_display = mo.md("W&B offline recording is active. Sync the saved run later.")
-    _wb_display
+    _wb_display  # noqa: B018 - marimo cell output
     return
 
 
@@ -636,7 +685,6 @@ def _(get_history, mo):
             for k in (
                 "sample_s",
                 "train_s",
-                "save_s",
                 "delta_s",
                 "verify_s",
                 "upload_s",
@@ -680,53 +728,272 @@ def _(get_history, mo):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    ## 2 · Meet the trainer and its serving-weight mirror
+    ## 2 · Fit a large model on one training GPU
 
-    The model starts from a fixed Qwen3-0.6B revision so both sides have the same base.
-    Training uses fp32 weights and AdamW. The serving copy uses bf16 weights to reduce memory.
-    The mirror tracks those bf16 bytes, rather than the optimizer state.
+    BF16 uses two bytes per weight. A second full set of gradients would exceed the GPU's
+    memory. We use activation checkpointing and update each parameter during the backward
+    pass, then release its gradient. The optimizer tracks row and column statistics for large
+    matrices, following Adafactor. All main-model weights are trainable. We skip the separate
+    speculative decoding heads, just as the NeMo-RL recipe does.
 
-    Read the cell below and find `WeightMirror.create`. Its version starts at `000000`.
-    Set `run_id_to_load` to the run ID you entered above, then run the cell.
-    The output shows the model name and how many weight tensors are in the mirror.
-    Rerunning this cell with the same settings reuses the trainer and its optimizer.
-    Start with a fresh run ID if you restart the kernel.
+    **Try it** · Set `run_id_to_load` below. Check the GPU memory after loading.
+    Find `FactoredUpdate.update` in the helper cell to see where each gradient is released.
+    Rerunning the load cell with the same settings reuses the existing model.
     """)
     return
 
 
+@app.cell(hide_code=True)
+def _(json, re, torch):
+    import torch.nn.functional as F
+    from safetensors import safe_open
+    from transformers.models.nemotron_h import modeling_nemotron_h as nem
+
+    def weight_key(name):
+        """Map one checkpoint tensor to a model parameter and optional expert slice."""
+        name = name.replace("backbone.", "model.", 1)
+        match = re.fullmatch(r"(.+\.experts)\.(\d+)\.(up_proj|down_proj)\.weight", name)
+        if match:
+            return match[1] + "." + match[3].split("_")[0], int(match[2])
+        return name, None
+
+    class Experts(torch.nn.Module):
+        def __init__(self, up, down, activation):
+            super().__init__()
+            self.up = torch.nn.Parameter(up)
+            self.down = torch.nn.Parameter(down)
+            self.act = activation
+
+        def forward(self, x, indices, weights):
+            order = indices.flatten().argsort(stable=True)
+            rows = torch.div(order, indices.shape[1], rounding_mode="floor")
+            counts = torch.zeros(len(self.up), device=x.device, dtype=torch.int32)
+            counts.scatter_add_(
+                0, indices.flatten().long(), torch.ones_like(order, dtype=torch.int32)
+            )
+            offsets = counts.cumsum(0, dtype=torch.int32)
+            hidden = F.grouped_mm(x.index_select(0, rows), self.up.transpose(1, 2), offs=offsets)
+            out = F.grouped_mm(self.act(hidden), self.down.transpose(1, 2), offs=offsets)
+            weighted = out * weights.flatten().index_select(0, order).unsqueeze(1)
+            return (
+                torch.zeros_like(x, dtype=weighted.dtype).index_add_(0, rows, weighted).to(x.dtype)
+            )
+
+    def prepare_base(folder):
+        """Drop only the separate speculative heads. Keep main-model shards byte identical."""
+        from cwtrain.hotload.mirror import tensor_locations
+
+        index_path = folder / "model.safetensors.index.json"
+        index = json.loads(index_path.read_text())
+        keep = {k: v for k, v in index["weight_map"].items() if not k.startswith("mtp.")}
+        locations = tensor_locations(folder)
+        if set(keep) != set(locations) or any(
+            locations[k].path.name != shard for k, shard in keep.items()
+        ):
+            raise ValueError("The downloaded shards do not match the main-model tensor index.")
+        config_path = folder / "config.json"
+        config = json.loads(config_path.read_text())
+        if config.get("architectures") != ["NemotronHForCausalLM"] or config.get(
+            "quantization_config"
+        ):
+            raise ValueError("Expected the pinned unquantized Nemotron-H checkpoint.")
+        config.pop("mtp_layers_block_type", None)
+        config["num_nextn_predict_layers"] = 0
+        config_path.write_text(json.dumps(config))
+        index_path.write_text(
+            json.dumps(
+                dict(
+                    metadata={"total_size": sum(loc.nbytes for loc in locations.values())},
+                    weight_map=keep,
+                )
+            )
+        )
+        return len(keep)
+
+    @torch.no_grad()
+    def load_model(folder):
+        # Build on meta, then copy one tensor at a time. Experts can span multiple shards.
+        config = nem.NemotronHConfig.from_dict(json.loads((folder / "config.json").read_text()))
+        config._attn_implementation = "sdpa"
+        config._experts_implementation = "eager"
+        with torch.device("meta"):
+            model = nem.NemotronHForCausalLM(config)
+        needed = set(model.state_dict())
+        matrices = {}
+        for path in sorted(folder.glob("*.safetensors")):
+            with safe_open(path, framework="pt") as shard:
+                for name in shard.keys():
+                    key, expert = weight_key(name)
+                    tensor = shard.get_tensor(name)
+                    if expert is not None:
+                        if key not in matrices:
+                            needed.remove(key + "_proj")
+                            matrices[key] = (
+                                torch.empty(
+                                    (128, *tensor.shape),
+                                    dtype=tensor.dtype,
+                                    device="cuda",
+                                ),
+                                set(),
+                            )
+                        weights, seen = matrices[key]
+                        weights[expert].copy_(tensor)
+                        seen.add(expert)
+                    else:
+                        needed.remove(key)
+                        parent, attr = key.rsplit(".", 1)
+                        module = model.get_submodule(parent)
+                        value = tensor.cuda()
+                        if isinstance(getattr(module, attr), torch.nn.Parameter):
+                            value = torch.nn.Parameter(value)
+                        setattr(module, attr, value)
+            print("Loaded", path.name, flush=True)
+        if needed or any(seen != set(range(128)) for _, seen in matrices.values()):
+            raise ValueError("Incomplete Nemotron checkpoint or expert layout.")
+        for dest in sorted({k.rsplit(".", 1)[0] for k in matrices}):
+            model.set_submodule(
+                dest,
+                Experts(
+                    matrices[dest + ".up"][0],
+                    matrices[dest + ".down"][0],
+                    model.get_submodule(dest).act_fn,
+                ),
+            )
+        model.train()
+        model.config.use_cache = False
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+        return model
+
+    return load_model, prepare_base, weight_key
+
+
+@app.cell(hide_code=True)
+def _(torch):
+    class FactoredUpdate:
+        """Adafactor-style second moments. One backward pass per batch, no gradient accumulation."""
+
+        def __init__(self, model):
+            self.moments = {}
+            self.step = 0
+            self.norms = {}
+            self.handles = [
+                p.register_post_accumulate_grad_hook(self.update)
+                for p in model.parameters()
+                if p.requires_grad
+            ]
+
+        def begin(self):
+            self.step += 1
+            self.norms.clear()
+
+        @torch.no_grad()
+        def update(self, p):
+            if id(p) in self.norms:
+                raise RuntimeError("A parameter received a second gradient in this step.")
+            g = p.grad.float()
+            p.grad = None
+            self.norms[id(p)] = torch.linalg.vector_norm(g)
+            # The first update uses the batch moments directly. Later steps blend them.
+            if g.ndim >= 2:
+                row = torch.linalg.vector_norm(g, dim=-1, keepdim=True).square_().div_(g.shape[-1])
+                col = torch.linalg.vector_norm(g, dim=-2, keepdim=True).square_().div_(g.shape[-2])
+                current = (row.clamp_min_(1e-30), col.clamp_min_(1e-30))
+            else:
+                current = (g.square().clamp_min_(1e-30),)
+            if p not in self.moments:
+                self.moments[p] = current
+            else:
+                for previous, batch in zip(self.moments[p], current, strict=True):
+                    previous.lerp_(batch, self.step**-0.8)
+            if g.ndim >= 2:
+                row, col = self.moments[p]
+                g.mul_((row / row.mean(-2, keepdim=True)).rsqrt_()).mul_(col.rsqrt())
+            else:
+                g.mul_(self.moments[p][0].rsqrt())
+            scale = g.numel() ** 0.5
+            lr = (torch.linalg.vector_norm(p, dtype=torch.float32) / scale).clamp_min_(1e-3) * 1e-5
+            update = lr / (torch.linalg.vector_norm(g) / scale).clamp_min_(1.0)
+            p.copy_(g.mul_(-update).add_(p))
+
+        def finish(self):
+            if len(self.norms) != len(self.handles):
+                raise RuntimeError("Some trainable weights received no gradient.")
+            norm = torch.linalg.vector_norm(torch.stack(list(self.norms.values())))
+            if not torch.isfinite(norm):
+                raise ValueError("Non-finite gradient. Discard this run.")
+            return norm.item()
+
+    return (FactoredUpdate,)
+
+
 @app.cell
-def _(DEVICE, SimpleNamespace, WORK, cfg, mo, time, torch, trainer_cache, uuid):
+def _(
+    DEVICE,
+    FactoredUpdate,
+    MODEL,
+    REVISION,
+    SimpleNamespace,
+    WORK,
+    cfg,
+    load_model,
+    mo,
+    prepare_base,
+    shutil,
+    time,
+    torch,
+    trainer_cache,
+    uuid,
+):
     # Try it: enter the same run ID you submitted in the settings form.
     run_id_to_load = ""
     mo.stop(
         run_id_to_load != cfg["run_id"],
         mo.md("Set `run_id_to_load` to your run ID to load the model."),
     )
-    from cwtrain.hotload import WeightMirror, inspect_snapshot, upload_snapshot
-    from cwtrain.hotload.mirror import tensor_locations
+    from cwtrain.hotload import inspect_snapshot, upload_snapshot
     from huggingface_hub import snapshot_download
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import PreTrainedTokenizerFast
 
-    MODEL = "Qwen/Qwen3-0.6B"
-    REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"
     if "run" not in trainer_cache:
+        if (
+            DEVICE != "cuda"
+            or not torch.cuda.is_bf16_supported()
+            or torch.cuda.get_device_properties(0).major < 10
+        ):
+            raise RuntimeError(
+                "Select an RTX Pro 6000 Blackwell in Molab for BF16 grouped matrix operations."
+            )
+        if torch.cuda.mem_get_info()[0] < 68 * 2**30:
+            raise RuntimeError(
+                "Free GPU memory before loading the 59 GiB model. Restart with a fresh run ID."
+            )
         _t = time.monotonic()
-        # Each settings submission gets its own work directory and trainer.
-        _base = snapshot_download(
+        _base = WORK / "base"
+        _base.mkdir(exist_ok=True)
+        _existing = sum(p.stat().st_size for p in _base.glob("*.safetensors"))
+        if shutil.disk_usage(_base).free + _existing < 65 * 2**30:
+            raise RuntimeError(
+                "Free at least 65 GiB of scratch space for the checkpoint and deltas."
+            )
+        print(
+            "Downloading 13 BF16 shards. The separate speculative head is excluded.",
+            flush=True,
+        )
+        snapshot_download(
             MODEL,
             revision=REVISION,
-            local_dir=WORK / "base",
-            allow_patterns=["*.json", "*.safetensors", "*.txt", "merges.txt"],
+            local_dir=_base,
+            allow_patterns=["*.json", "*.safetensors", "*.jinja"],
+            ignore_patterns=["model-00014-*.safetensors"],
+            max_workers=3,
+            token=False,
         )
-        from pathlib import Path as _Path
-
-        _base = _Path(_base)
-        _tok = AutoTokenizer.from_pretrained(_base)
-        _model = AutoModelForCausalLM.from_pretrained(_base, dtype=torch.float32).to(DEVICE)
-        _model.gradient_checkpointing_enable()
-        _model.config.use_cache = False
-        _mirror = WeightMirror.create(_base, WORK / "mirror", version="000000")
+        _count = prepare_base(_base)
+        _tok = PreTrainedTokenizerFast(
+            tokenizer_file=str(_base / "tokenizer.json"),
+            chat_template=(_base / "chat_template.jinja").read_text(),
+        )
+        _model = load_model(_base)
         trainer_cache["run"] = SimpleNamespace(
             session=uuid.uuid4().hex,
             name=cfg["run_id"],
@@ -734,20 +1001,22 @@ def _(DEVICE, SimpleNamespace, WORK, cfg, mo, time, torch, trainer_cache, uuid):
             base=_base,
             tok=_tok,
             model=_model,
-            opt=torch.optim.AdamW(_model.parameters(), lr=1e-5, weight_decay=0.0),
-            mirror=_mirror,
-            names=sorted(tensor_locations(_base)),
+            opt=FactoredUpdate(_model),
+            tensor_count=_count,
             step=0,
             pending=None,
             failed=False,
             bootstrapped=False,
+            deltas=[],
             last_identity=f"{cfg['run_id']}-v000000",
         )
-        _load_time = time.monotonic() - _t
-        mo.md(f"Loaded {MODEL} in {_load_time:.1f}s.")
+        print("Loaded", MODEL, "in", round(time.monotonic() - _t, 1), "seconds.")
     run = trainer_cache["run"]
-    mo.md(f"Trainer ready with **{len(run.names)} mirrored tensors**.")
-    return MODEL, REVISION, inspect_snapshot, run, upload_snapshot
+    mo.md(
+        f"Trainer ready with **{run.tensor_count:,} checkpoint tensors** "
+        f"and **{torch.cuda.memory_allocated() / 2**30:.2f} GiB** allocated."
+    )
+    return inspect_snapshot, run, upload_snapshot
 
 
 @app.cell(hide_code=True)
@@ -755,8 +1024,8 @@ def _(mo):
     mo.md(r"""
     ## 3 · Give the serving service its starting weights
 
-    A serving deployment must first read a full model. We upload the base model and a full
-    snapshot called the **chain root**. Every later delta refers to an exact predecessor.
+    One upload serves as both the deployment model and the first full snapshot, called
+    the **chain root**. Every later delta refers to an exact predecessor.
     The chain is valid only when the trainer and service agree on that starting version.
 
     Submit your run settings above to generate a command for your bucket, zone, and run ID.
@@ -772,10 +1041,12 @@ def _(mo):
     requests to the gateway and exchanges files and messages through S3.
 
 
-    Read the two calls to `upload_snapshot`. The first puts the base model in S3. The second
-    puts the full chain root where the serving deployment can load it.
-    Set `publish_weights = True` and run the cell. Look for the ready message. The cell writes
-    `ready.json` only after both uploads finish. If an upload fails, run the same cell again.
+    The tested configuration uses reserved capacity in US-WEST-04A. Use `--capacity-class on-demand`
+    if needed. We limit context to 1,024 tokens and active sequences to four so the H100 has
+    space to reload weights.
+
+    Set `publish_weights = True` and run the upload cell. It writes `ready.json` after the
+    index and every shard have arrived. If an upload fails, run the same cell again.
     """)
     return
 
@@ -798,7 +1069,9 @@ def _(cfg, mo):
             "--run-id",
             cfg["run_id"],
             "--steps",
-            "3",
+            str(int(cfg["steps"])),
+            "--capacity-class",
+            "reserved",
             "--storage-auth",
             "cwic",
         ]
@@ -823,7 +1096,10 @@ def _(
 ):
     # Try it: read the upload order, then change False to True.
     publish_weights = False
-    mo.stop(not publish_weights, mo.md("Set `publish_weights = True` to upload the weights."))
+    mo.stop(
+        not publish_weights,
+        mo.md("Set `publish_weights = True` to upload the weights."),
+    )
     mo.stop(run.bootstrapped, mo.md("The starting weights are already in S3."))
     _existing = read_message("ready.json")
     if _existing is not None and _existing.get("session") != run.session:
@@ -833,33 +1109,29 @@ def _(
     upload_snapshot(
         inspect_snapshot(run.base),
         bucket=cfg["bucket"],
-        path_prefix=f"{PREFIX}/models",
-        identity="base",
-        s3=s3,
-    )
-    _root = run.work / "root"
-    if not (_root / "model.safetensors.index.json").exists():
-        run.mirror.write_full_snapshot(_root)
-    upload_snapshot(
-        inspect_snapshot(_root),
-        bucket=cfg["bucket"],
+        workers=3,
+        on_file=lambda path, size: print("Staged", path.name, flush=True),
         path_prefix=f"{PREFIX}/hotload",
         identity=run.last_identity,
         s3=s3,
     )
     put_message(
-        "ready.json", run.session, model=MODEL, revision=REVISION, root_identity=run.last_identity
+        "ready.json",
+        run.session,
+        model=MODEL,
+        revision=REVISION,
+        root_identity=run.last_identity,
     )
     run.bootstrapped = True
-    mo.md("**Ready for the laptop driver.** The base model and chain root are uploaded.")
+    mo.md("**Ready for the laptop driver.** The shared base snapshot is uploaded.")
     return
 
 
 @app.cell(hide_code=True)
-def _(DEVICE, asyncio, random, reward, run, shutil, time, torch):
-    PROMPTS, GROUP, MAX_TOKENS, TEMPERATURE = 8, 4, 384, 1.0
+def _(DEVICE, asyncio, random, reward, run, torch):
+    import math as _math
 
-    async def sample_remote(tasks, *, base_url, model, token):
+    async def sample_remote(tasks, *, base_url, model, token, probe=False):
         from cwtrain.integrations.rollout import CompletionSampler, RolloutConfig
 
         sampler = CompletionSampler(
@@ -867,15 +1139,21 @@ def _(DEVICE, asyncio, random, reward, run, shutil, time, torch):
                 base_url=base_url,
                 model=model,
                 api_key=token,
-                concurrency=8,
+                concurrency=16,
                 require_logprobs=True,
+                timeout=120,
+                max_attempts=2,
             )
         )
+        count, limit = (1, 16) if probe else (4, 128)
         try:
             groups = await asyncio.gather(
                 *(
                     sampler.sample(
-                        task["prompt_ids"], GROUP, max_tokens=MAX_TOKENS, temperature=TEMPERATURE
+                        task["prompt_ids"],
+                        count,
+                        max_tokens=limit,
+                        temperature=0.0 if probe else 1.0,
                     )
                     for task in tasks
                 )
@@ -884,147 +1162,205 @@ def _(DEVICE, asyncio, random, reward, run, shutil, time, torch):
             await sampler.aclose()
         result = []
         for group in groups:
-            if len(group) != GROUP:
-                raise ValueError("deployment did not return four completions per prompt")
+            if len(group) != count:
+                raise ValueError("Unexpected number of completions.")
             row = []
             for completion in group:
+                ids, probs = completion.token_ids, completion.token_logprobs
                 if (
-                    not completion.token_ids
-                    or not completion.token_logprobs
-                    or len(completion.token_ids) != len(completion.token_logprobs)
+                    not ids
+                    or len(ids) > limit
+                    or not probs
+                    or len(ids) != len(probs)
+                    or not all(map(_math.isfinite, probs))
                 ):
-                    raise ValueError("deployment must return exact token IDs and aligned log-probs")
-                row.append(
-                    dict(
-                        ids=list(completion.token_ids),
-                        logprobs=list(completion.token_logprobs),
-                        text=completion.text,
-                        cached=completion.cached_tokens,
-                    )
-                )
+                    raise ValueError("Each generated token needs a finite log-probability.")
+                row.append(dict(ids=list(ids), logprobs=list(probs), text=completion.text))
             result.append(row)
         return result
 
     def make_prompts(step):
         rng = random.Random(step)
+        numbers = (
+            [(124, 17, 212), (537, 39, 317), (629, 87, 459), (937, 65, 733)]
+            if step == 1
+            else [
+                (rng.randint(101, 999), rng.randint(13, 99), rng.randint(100, 999))
+                for _ in range(4)
+            ]
+        )
         tasks = []
-        for _ in range(PROMPTS):
-            (a, b, c) = (rng.randint(101, 999), rng.randint(13, 99), rng.randint(100, 999))
+        for a, b, c in numbers:
             question = (
-                f"What is {a} * {b} + {c}? Think briefly, then put only "
-                "the final number in \\boxed{}."
+                f"What is {a} * {b} + {c}? Show your arithmetic briefly, "
+                "then write the final integer in \\boxed{}."
             )
-            ids = run.tok.apply_chat_template(
-                [{"role": "user", "content": question}],
+            text = run.tok.apply_chat_template(
+                [dict(role="user", content=question)],
+                tokenize=False,
                 add_generation_prompt=True,
                 enable_thinking=False,
-                tokenize=True,
-                return_dict=False,
             )
-            tasks.append({"question": question, "answer": a * b + c, "prompt_ids": list(ids)})
+            ids = run.tok.encode(text, add_special_tokens=False)
+            tasks.append(dict(question=question, answer=a * b + c, prompt_ids=ids))
         return tasks
 
     def train_step(batch):
-        """GRPO with group-normalized advantages. Returns the step's metrics."""
-        (tok, model, opt) = (run.tok, run.model, run.opt)
+        """One group-relative update from the exact tokens returned by DI."""
         samples = []
+        correct = mixed = 0
         for task, group in zip(batch["tasks"], batch["groups"], strict=True):
-            rewards = torch.tensor([reward(c["text"], task["answer"]) for c in group])
-            adv = (rewards - rewards.mean()) / (rewards.std() + 0.0001)
-            samples += [
-                (task["prompt_ids"], c, float(r), float(a))
-                for (c, r, a) in zip(group, rewards, adv, strict=True)
-            ]
-        mean_reward = sum((s[2] for s in samples)) / len(samples)
-        if all((a == 0 for (*_, a) in samples)):
-            return {"reward": mean_reward, "loss": 0.0, "logprob_gap": None, "trained": False}
-        tokens = sum((len(c["ids"]) for (_, c, _, _) in samples))
-        (loss_total, gap_sum, gap_n) = (0.0, 0.0, 0)
-        opt.zero_grad(set_to_none=True)
-        for k in range(0, len(samples), 8):
-            chunk = samples[k : k + 8]
-            seqs = [p + c["ids"] for (p, c, _, _) in chunk]
-            width = max(map(len, seqs))
-            ids = torch.tensor(
-                [s + [tok.eos_token_id] * (width - len(s)) for s in seqs], device=DEVICE
+            scores = [reward(c["text"], task["answer"], len(c["ids"])) for c in group]
+            hits = sum(s > 0.5 for s in scores)
+            correct += hits
+            mixed += int(0 < hits < len(group))
+            mean = sum(scores) / len(scores)
+            samples.extend(
+                (task["prompt_ids"], c, s, s - mean) for c, s in zip(group, scores, strict=True)
             )
-            attn = torch.tensor(
-                [[1] * len(s) + [0] * (width - len(s)) for s in seqs], device=DEVICE
-            )
-            with torch.autocast(DEVICE, dtype=torch.bfloat16, enabled=DEVICE == "cuda"):
-                logits = model(input_ids=ids, attention_mask=attn).logits[:, :-1]
-            logp = logits.float().log_softmax(-1).gather(-1, ids[:, 1:, None])[..., 0]
-            loss = 0.0
-            for row, (p, c, _, a) in enumerate(chunk):
-                span = slice(len(p) - 1, len(p) - 1 + len(c["ids"]))
-                loss = loss - a * logp[row, span].sum()
-                if c["logprobs"]:
-                    engine = torch.tensor(c["logprobs"], device=DEVICE)
-                    gap_sum += (logp[row, span].detach() - engine).abs().sum().item()
-                    gap_n += len(c["logprobs"])
-            (loss / tokens).backward()
-            loss_total += loss.item() / tokens
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
-        return {
-            "reward": mean_reward,
-            "loss": loss_total,
-            "grad_norm": float(grad_norm),
-            "logprob_gap": gap_sum / gap_n if gap_n else None,
-            "trained": True,
-        }
+        tokens = sum(len(c["ids"]) for _, c, _, _ in samples)
+        metrics = dict(
+            reward=sum(s for _, _, s, _ in samples) / len(samples),
+            correct=correct,
+            mixed_groups=mixed,
+            response_tokens=tokens,
+        )
+        if all(abs(a) < 1e-6 for *_, a in samples):
+            return dict(**metrics, loss=0.0, logprob_gap=None, trained=False)
+        seqs = [p + c["ids"] for p, c, _, _ in samples]
+        width = max(map(len, seqs))
+        ids = torch.tensor([s + [0] * (width - len(s)) for s in seqs], device=DEVICE)
+        if DEVICE == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        run.opt.begin()
+        logits = run.model(
+            input_ids=ids[:, :-1].contiguous(), use_cache=False, logits_to_keep=0
+        ).logits
+        nll = torch.nn.functional.cross_entropy(
+            logits.flatten(0, 1).float(), ids[:, 1:].reshape(-1), reduction="none"
+        ).reshape(len(samples), -1)
+        loss, gap = 0.0, 0.0
+        for i, (p, c, _, advantage) in enumerate(samples):
+            # Exclude the prompt and right padding. One denominator for the whole batch.
+            span = nll[i, len(p) - 1 : len(p) - 1 + len(c["ids"])]
+            loss = loss + advantage * span.sum()
+            gap = gap + (span.detach() + torch.tensor(c["logprobs"], device=DEVICE)).abs().sum()
+        loss = loss / tokens
+        if not torch.isfinite(loss):
+            raise ValueError("Non-finite training loss.")
+        loss.backward()
+        grad_norm = run.opt.finish()
+        if DEVICE == "cuda":
+            torch.cuda.synchronize()
+            metrics["peak_gib"] = torch.cuda.max_memory_allocated() / 2**30
+        return dict(
+            **metrics,
+            loss=loss.item(),
+            grad_norm=grad_norm,
+            logprob_gap=gap.item() / tokens,
+            trained=True,
+        )
+
+    return make_prompts, sample_remote, train_step
+
+
+@app.cell(hide_code=True)
+def _(SimpleNamespace, json, run, time, torch, weight_key):
+    from contextlib import ExitStack
+
+    import numpy as np
+    import zstandard
+    from cwtrain.hotload.delta import write_safetensors
+    from cwtrain.hotload.mirror import adler32_hex
+    from safetensors import safe_open as _safe_open
 
     def export_delta(version):
-        """Save bf16 weights, encode a delta and verify it against the mirror."""
-        from cwtrain.hotload.delta import write_delta
-        from safetensors.torch import save_file
-
-        timings = {}
-        t = time.monotonic()
-        new_dir = run.work / "ckpt"
-        shutil.rmtree(new_dir, ignore_errors=True)
-        new_dir.mkdir(parents=True)
-        state = run.model.state_dict()
-        save_file(
-            {n: state[n].detach().to(torch.bfloat16).contiguous().cpu() for n in run.names},
-            new_dir / "model.safetensors",
-            metadata={"format": "pt"},
-        )
-        shutil.copy(run.base / "config.json", new_dir / "config.json")
-        timings["save_s"] = time.monotonic() - t
-        t = time.monotonic()
-        delta_dir = run.work / "deltas" / f"v{version:06d}"
-        shutil.rmtree(delta_dir, ignore_errors=True)
-        stats = write_delta(
-            run.mirror.root,
-            new_dir,
-            delta_dir,
-            version=f"{version:06d}",
-            base_version=f"{version - 1:06d}",
-        )
-        timings["delta_s"] = time.monotonic() - t
-        t = time.monotonic()
-        if stats.is_empty:
-            run.mirror.advance(f"{version:06d}")
-            verified = 0
-        else:
-            verified = run.mirror.apply_delta(delta_dir).tensors_changed
-        timings["verify_s"] = time.monotonic() - t
-        shutil.rmtree(new_dir)
+        """Keep the base immutable. Replay prior XORs one tensor at a time for later steps."""
+        start = time.monotonic()
+        out = run.work / f"v{version:06d}"
+        out.mkdir()
+        params = run.model.state_dict()
+        blobs, checks = {}, {}
+        enc, dec = zstandard.ZstdCompressor(level=1), zstandard.ZstdDecompressor()
+        changed_bytes = experts = 0
+        verify_s = 0.0
+        with ExitStack() as stack:
+            chain = []
+            for path in run.deltas:
+                shard = stack.enter_context(_safe_open(path, framework="np"))
+                chain.append((shard, shard.metadata()))
+            for path in sorted(run.base.glob("*.safetensors")):
+                with _safe_open(path, framework="pt") as base:
+                    for name in base.keys():
+                        key, expert = weight_key(name)
+                        new = params[key] if expert is None else params[key][expert]
+                        old = base.get_tensor(name)
+                        if old.shape != new.shape or old.dtype != new.dtype:
+                            raise ValueError(f"Tensor layout changed for {name}")
+                        before = old.reshape(-1).view(torch.uint8).numpy()
+                        for shard, checksum in chain:
+                            if name in checksum:
+                                mask = dec.decompress(shard.get_tensor(name))
+                                before = np.bitwise_xor(before, np.frombuffer(mask, np.uint8))
+                                if adler32_hex(before) != checksum[name]:
+                                    raise ValueError(f"Prior delta mismatch for {name}")
+                        after = new.contiguous().cpu().reshape(-1).view(torch.uint8).numpy()
+                        diff = np.bitwise_xor(before, after)
+                        if not diff.any():
+                            continue
+                        blobs[name] = enc.compress(diff)
+                        t = time.monotonic()
+                        rebuilt = np.bitwise_xor(
+                            before, np.frombuffer(dec.decompress(blobs[name]), np.uint8)
+                        )
+                        if not np.array_equal(rebuilt, after):
+                            raise ValueError(f"Delta mismatch for {name}")
+                        checks[name] = adler32_hex(after)
+                        verify_s += time.monotonic() - t
+                        changed_bytes += after.nbytes
+                        experts += int(expert is not None)
+                        del before, after, diff, rebuilt
+                print(
+                    "Compared",
+                    path.name,
+                    "·",
+                    len(blobs),
+                    "changed tensors",
+                    flush=True,
+                )
+        wire = 0
+        if blobs:
+            filename = "delta.safetensors"
+            write_safetensors(out / filename, blobs, checks)
+            index = dict(
+                metadata=dict(
+                    version=f"{run.name}-v{version:06d}",
+                    base_version=run.last_identity,
+                    delta_encoding="xor",
+                    compression_format="zstd",
+                    checksum_format="adler32",
+                ),
+                weight_map={name: filename for name in blobs},
+            )
+            index_path = out / "model.safetensors.index.json"
+            index_path.write_text(json.dumps(index))
+            wire = (out / filename).stat().st_size + index_path.stat().st_size
         return (
-            delta_dir,
-            stats,
-            {
-                "tensors_changed": stats.tensors_changed,
-                "tensors_total": stats.tensors_total,
-                "changed_mb": stats.bytes_changed / 2**20,
-                "wire_mb": stats.wire_bytes / 2**20,
-                "verified": verified,
-                **timings,
-            },
+            out,
+            SimpleNamespace(is_empty=not blobs),
+            dict(
+                tensors_changed=len(blobs),
+                tensors_total=run.tensor_count,
+                experts_changed=experts,
+                changed_mb=changed_bytes / 2**20,
+                wire_mb=wire / 2**20,
+                verified=len(checks),
+                delta_s=time.monotonic() - start - verify_s,
+                verify_s=verify_s,
+            ),
         )
 
-    return export_delta, make_prompts, sample_remote, train_step
+    return (export_delta,)
 
 
 @app.cell(hide_code=True)
@@ -1093,6 +1429,8 @@ def _(
             if (
                 parsed.scheme != "https"
                 or not parsed.hostname
+                or not parsed.hostname.endswith(".gw.cwinference.com")
+                or parsed.port not in (None, 443)
                 or parsed.username is not None
                 or parsed.password is not None
                 or parsed.query
@@ -1104,36 +1442,57 @@ def _(
             token = os.environ.get("WANDB_API_KEY", "").strip()
             if not token:
                 raise ValueError("Set WANDB_API_KEY in Molab for gateway rollout access.")
-            started = time.monotonic()
             tasks = make_prompts(step)
+            before = None
+            if request.get("probe"):
+                print("Checking a fixed prompt before the update.", flush=True)
+                before = (
+                    await sample_remote(
+                        tasks[:1],
+                        base_url=endpoint,
+                        model=run.name,
+                        token=token,
+                        probe=True,
+                    )
+                )[0][0]
+            print("Sampling 16 answers from", run.last_identity, flush=True)
+            started = time.monotonic()
             groups = await sample_remote(tasks, base_url=endpoint, model=run.name, token=token)
             batch = dict(tasks=tasks, groups=groups, sample_s=time.monotonic() - started)
             if (
-                len(batch.get("tasks", [])) != 8
+                len(batch.get("tasks", [])) != 4
                 or any(len(g) != 4 for g in batch.get("groups", []))
-                or len(batch.get("groups", [])) != 8
+                or len(batch.get("groups", [])) != 4
             ):
-                raise ValueError("Expected 8 prompts with 4 completions each.")
+                raise ValueError("Expected 4 prompts with 4 completions each.")
             for task, group in zip(batch["tasks"], batch["groups"], strict=True):
-                if not task["prompt_ids"] or len(task["prompt_ids"]) > 4096:
+                if not task["prompt_ids"] or len(task["prompt_ids"]) + 128 > 1024:
                     raise ValueError("Invalid prompt length.")
                 for completion in group:
                     if (
                         not completion["ids"]
-                        or len(completion["ids"]) > 384
+                        or len(completion["ids"]) > 128
                         or len(completion["logprobs"]) != len(completion["ids"])
                     ):
                         raise ValueError("Completion tokens and log-probs must align.")
             try:
                 started = time.monotonic()
+                print("Training on the sampled token IDs.", flush=True)
                 metrics = train_step(batch)
                 metrics.update(train_s=time.monotonic() - started, sample_s=batch["sample_s"])
+                print(
+                    "Training finished. Checking the delta against the served weights.",
+                    flush=True,
+                )
                 delta, stats, delta_metrics = export_delta(step)
                 metrics.update(delta_metrics)
             except Exception as exc:
                 run.failed = True
                 put_message(
-                    "control/trainer-error.json", run.session, step=step, error=type(exc).__name__
+                    "control/trainer-error.json",
+                    run.session,
+                    step=step,
+                    error=type(exc).__name__,
                 )
                 raise
             run.step = step
@@ -1146,6 +1505,7 @@ def _(
                 identity=run.last_identity if stats.is_empty else f"{run.name}-v{step:06d}",
                 previous_identity=run.last_identity,
                 upload_s=0.0,
+                probe=(tasks[:1], endpoint, before) if before is not None else None,
             )
         pending = run.pending
         if not pending["empty"]:
@@ -1174,6 +1534,30 @@ def _(
         ack = wait_message(f"acks/{pending['step']:06d}.json", pending["step"])
         if ack is None or ack.get("identity") != pending["identity"]:
             raise ValueError("Laptop did not acknowledge the expected served identity.")
+        if pending["probe"] is not None:
+            tasks, endpoint, before = pending["probe"]
+            token = os.environ.get("WANDB_API_KEY", "").strip()
+            started = time.monotonic()
+            after = (
+                await sample_remote(
+                    tasks, base_url=endpoint, model=run.name, token=token, probe=True
+                )
+            )[0][0]
+            pending["metrics"].update(
+                probe_s=time.monotonic() - started,
+                probe_tokens=len(after["ids"]),
+                same_tokens=before["ids"] == after["ids"],
+                first_logprob_before=before["logprobs"][0],
+                first_logprob_after=after["logprobs"][0],
+            )
+            put_message(
+                "control/probe.json",
+                run.session,
+                step=pending["step"],
+                identity=pending["identity"],
+            )
+        if not pending["empty"]:
+            run.deltas.append(pending["delta"] / "delta.safetensors")
         run.last_identity = pending["identity"]
         metrics = pending["metrics"]
         for key in ("hotload_s", "step_s"):
@@ -1227,16 +1611,14 @@ def _(mo):
 
 @app.cell
 def _(re):
-    def reward(text, answer):
-        found = re.findall("\\\\boxed\\{\\s*([-\\d,\\.]+)\\s*\\}", text)
-        try:
-            return float(bool(found) and float(found[-1].replace(",", "")) == answer)
-        except ValueError:
-            return 0.0
+    def reward(text, answer, token_count):
+        found = re.findall(r"\\boxed\{\s*([0-9,]+)\s*\}", text)
+        correct = bool(found) and found[-1].replace(",", "") == str(answer)
+        return float(correct) + 0.05 * bool(found) - 0.001 * token_count
 
-    # Try it: change the sample answer and see how the score changes.
+    # Try it: change the box, then increase the response length.
     sample_answer = r"The result is \boxed{42}."
-    print("Reward:", reward(sample_answer, answer=42))
+    print("Reward", reward(sample_answer, answer=42, token_count=12))
     return (reward,)
 
 
@@ -1269,13 +1651,15 @@ def _(mo):
     mo.md(r"""
     ## 4 · Read one iteration, then run it
 
-    The implementation follows the same order as an ordinary GRPO loop:
-
-    1. Build eight arithmetic prompts and sample four answers for each prompt.
-    2. Score each answer: 1 for a correct boxed number, 0 otherwise.
-    3. Normalize rewards within each group and update the model.
-    4. Save serving weights, encode a delta, and check it against the mirror.
-    5. Upload the delta and wait for the laptop to verify that the replicas serve it.
+    1. Ask four questions. Collect four answers per question, capped at 128 tokens each.
+    2. Give one point for a correct answer, add 0.05 for a boxed number and subtract 0.001
+       per generated token.
+    3. Subtract each group's mean reward. Weight the response token losses by these advantages
+       and divide their sum by the total response token count. Use the original token IDs.
+    4. Compare each tensor with the last served weights, compress its XOR and verify the result.
+    5. Upload the delta and wait for the laptop to verify the serving version.
+       On the final step, repeat a fixed prompt before and after the update. Identical text
+       can still have different token probabilities.
 
     If all rewards within every group are equal, all advantages are zero and the optimizer
     update is skipped. An empty delta needs no hot-load. A zero loss alone does not prove
@@ -1290,7 +1674,8 @@ def _(mo):
     deployment and verifies the starting weights. Check the laptop terminal for setup errors.
 
     **Try it.** Set `target_step = 1` and run the cell. Check the first point in **Training
-    progress** and the serving version in the laptop log. Then change the target to 2 and 3.
+    progress** and the serving version in the laptop log. For a longer run, raise the target
+    one step at a time.
     The target is the total number of steps to finish. Match the final target to the laptop's
     `--steps` argument. To retry an interrupted upload, run the cell with the same target.
     """)
@@ -1299,7 +1684,7 @@ def _(mo):
 
 @app.cell
 async def _(mo, os, process_request, run, set_history, wandb_tracker):
-    # Try it: set 1 first, then 2 and 3 as you inspect each result.
+    # Try it: set 1 first. For a longer run, increase this up to the configured step count.
     target_step = 0
     mo.stop(target_step == 0, mo.md("Set `target_step = 1` to run the first training step."))
     if type(target_step) is not int or not 1 <= target_step <= 10:
@@ -1349,8 +1734,10 @@ def _(get_history, mo):
     - Open **Step metrics** in Training progress. Did the model update when you expected it to?
     - Compare the changed-weight size with the uploaded delta size. Is compression useful here?
     - Compare the served identity in the laptop log with this step.
-    - Run one more step. Does reward improve? A few stochastic batches can fluctuate;
-      loss and reward do not have to move together on every step.
+    - Did training or exporting take longer? Add the encode and verify times to get export time.
+    - On the last step, compare the two first-token log probabilities in **Step metrics**.
+      A changed probability shows the model scored the prompt differently. It cannot establish
+      a gain in accuracy.
     """)
     return
 
