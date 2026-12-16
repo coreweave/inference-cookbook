@@ -159,12 +159,15 @@ After submitting the notebook's main settings:
 
 1. Under **W&B logging**, set the project and optional entity/team, and click
    **Start or restart W&B run** before training.
-2. **Training progress** uses native notebook charts for loss, mean reward, gradient norm,
-   and trainer/engine log-probability gap. Charts work without W&B login or tracking.
-   Weight-sync sizes, timings, and the metric table are available in expandable details.
-   An optional external link opens the W&B run; no webpage is embedded in the notebook.
-3. Train normally. Molab logs reward, loss, gradient norm, log-probability gap, delta compression,
-   verified tensor counts, GPU/machine stats and stage timings. The laptop returns hot-load and
+2. Watch **Training progress** below the `target_step` cell. It shows the current stage,
+   including how many weight shards have been checked. Loss and mean reward appear after
+   the first batch. Orange marks a pending step. Blue marks a completed step with a
+   verified serving version. The charts update even when you run several steps together
+   or leave W&B logging off. After the cell finishes, expand the diagnostics, timing
+   charts and step table to inspect the verified results.
+3. Molab sends each verified step to W&B when logging is enabled. It logs reward,
+   loss, gradient norm, log-probability gap, delta compression, verified tensor counts,
+   GPU and system metrics, and stage timings. The laptop returns hot-load and
    full-step timings in its CAIOS acknowledgments, so those are visible here too.
 4. After the last step, set `finish_wandb = True` and run the final code cell to save the
    verified-step table. Set it back to `False` before starting another W&B run.

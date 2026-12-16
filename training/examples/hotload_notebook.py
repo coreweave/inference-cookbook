@@ -515,7 +515,7 @@ def _(os):
                         title="Seconds per stage",
                         xname="Training step",
                     )
-                self.run.log(payload, step=step)
+                self.run.log(payload, step=step, commit=True)
                 self.run.summary.update({"completed_steps": step, "last_served_identity": identity})
             except Exception:
                 LOG.warning("W&B step logging failed; training continues")
@@ -638,90 +638,6 @@ def _(mo, wandb_tracker):
     else:
         _wb_display = mo.md("W&B offline recording is active. Sync the saved run later.")
     _wb_display  # noqa: B018 - marimo cell output
-    return
-
-
-@app.cell(hide_code=True)
-def _(get_history, mo):
-    import altair as alt
-    import pandas as pd
-
-    _h = get_history()
-    history = (
-        pd.DataFrame([{"step": s, **m} for s, m in sorted(_h.items())])
-        if _h
-        else pd.DataFrame(columns=["step", "loss", "reward"])
-    )
-    _charts = []
-    for _metric, _title in [
-        ("loss", "Training loss"),
-        ("reward", "Mean reward"),
-        ("grad_norm", "Gradient norm"),
-        ("logprob_gap", "Trainer versus engine log-probability gap"),
-    ]:
-        if _metric in history:
-            _charts.append(
-                alt.Chart(history)
-                .mark_line(point=True)
-                .encode(
-                    x=alt.X("step:Q", title="Training step", axis=alt.Axis(tickMinStep=1)),
-                    y=alt.Y(f"{_metric}:Q", title=_title, scale=alt.Scale(zero=False)),
-                    tooltip=["step:Q", alt.Tooltip(f"{_metric}:Q", title=_title)],
-                )
-                .properties(title=_title, width=560, height=180)
-            )
-    _details = []
-    if _h:
-        _details.append(
-            alt.Chart(
-                history.melt("step", ["changed_mb", "wire_mb"], var_name="size", value_name="MiB")
-            )
-            .mark_bar()
-            .encode(x="step:O", xOffset="size:N", y="MiB:Q", color="size:N")
-            .properties(title="Verified delta size", width=560, height=180)
-        )
-        _phases = [
-            k
-            for k in (
-                "sample_s",
-                "train_s",
-                "delta_s",
-                "verify_s",
-                "upload_s",
-                "hotload_s",
-            )
-            if k in history
-        ]
-        if _phases:
-            _details.append(
-                alt.Chart(history.melt("step", _phases, var_name="stage", value_name="seconds"))
-                .mark_bar()
-                .encode(x="step:O", y="seconds:Q", color="stage:N")
-                .properties(title="Seconds per stage", width=560, height=180)
-            )
-    mo.vstack(
-        [
-            mo.md("## Training progress"),
-            mo.md(
-                f"**{len(_h)} completed steps.** Metrics match those logged to W&B when enabled."
-                if _h
-                else "Run training steps below to populate these native notebook charts."
-            ),
-            *_charts,
-            *(
-                [
-                    mo.accordion(
-                        {
-                            "Weight sync and timing details": mo.vstack(_details),
-                            "Step metrics": mo.ui.table(history.round(3), selection=None),
-                        }
-                    )
-                ]
-                if _h
-                else []
-            ),
-        ]
-    )
     return
 
 
@@ -1005,6 +921,7 @@ def _(
             tensor_count=_count,
             step=0,
             pending=None,
+            history={},
             failed=False,
             bootstrapped=False,
             deltas=[],
@@ -1274,7 +1191,7 @@ def _(SimpleNamespace, json, run, time, torch, weight_key):
     from cwtrain.hotload.mirror import adler32_hex
     from safetensors import safe_open as _safe_open
 
-    def export_delta(version):
+    def export_delta(version, report=None):
         """Keep the base immutable. Replay prior XORs one tensor at a time for later steps."""
         start = time.monotonic()
         out = run.work / f"v{version:06d}"
@@ -1289,7 +1206,8 @@ def _(SimpleNamespace, json, run, time, torch, weight_key):
             for path in run.deltas:
                 shard = stack.enter_context(_safe_open(path, framework="np"))
                 chain.append((shard, shard.metadata()))
-            for path in sorted(run.base.glob("*.safetensors")):
+            files = sorted(run.base.glob("*.safetensors"))
+            for file_no, path in enumerate(files, 1):
                 with _safe_open(path, framework="pt") as base:
                     for name in base.keys():
                         key, expert = weight_key(name)
@@ -1320,14 +1238,10 @@ def _(SimpleNamespace, json, run, time, torch, weight_key):
                         changed_bytes += after.nbytes
                         experts += int(expert is not None)
                         del before, after, diff, rebuilt
-                print(
-                    "Compared",
-                    path.name,
-                    "·",
-                    len(blobs),
-                    "changed tensors",
-                    flush=True,
-                )
+                if report:
+                    report(
+                        f"Checked {file_no}/{len(files)} shards · {len(blobs):,} changed tensors"
+                    )
         wire = 0
         if blobs:
             filename = "delta.safetensors"
@@ -1365,8 +1279,53 @@ def _(SimpleNamespace, json, run, time, torch, weight_key):
 
 @app.cell(hide_code=True)
 def _(mo):
-    get_history, set_history = mo.state({})
-    return get_history, set_history
+    import altair as alt
+
+    def training_panel(history, target, stage, pending=None):
+        """Show the current batch immediately. Only the laptop can confirm a serving version."""
+        rows = [
+            dict(step=s, loss=m["loss"], reward=m["reward"], status="Verified")
+            for s, m in sorted(history.items())
+        ]
+        verified = len(rows)
+        if pending is not None:
+            rows.append(
+                dict(
+                    step=verified + 1,
+                    loss=pending["loss"],
+                    reward=pending["reward"],
+                    status="Pending",
+                )
+            )
+        header = mo.md(f"**{verified} of {max(verified, target)} steps verified** · {stage}")
+        if not rows:
+            return mo.vstack(
+                [header, mo.md("Loss and reward will appear after the first training batch.")]
+            )
+        charts = []
+        for metric, title in [("loss", "Training loss"), ("reward", "Mean reward")]:
+            base = alt.Chart(alt.Data(values=rows)).encode(
+                x=alt.X("step:O", title="Training step", axis=alt.Axis(labelAngle=0)),
+                y=alt.Y(f"{metric}:Q", title=None, scale=alt.Scale(zero=False)),
+                tooltip=[
+                    "step:O",
+                    alt.Tooltip(f"{metric}:Q", title=title, format=".6f"),
+                    "status:N",
+                ],
+            )
+            points = base.mark_circle(size=100, opacity=1).encode(
+                color=alt.condition(
+                    alt.datum.status == "Pending", alt.value("#e28b16"), alt.value("#2673be")
+                )
+            )
+            charts.append(
+                (base.mark_line(color="#2673be") + points).properties(
+                    title=f"{title}  {rows[-1][metric]:.5f}", width=245, height=140
+                )
+            )
+        return mo.vstack([header, mo.hstack(charts, wrap=True, justify="start", gap=2)])
+
+    return alt, training_panel
 
 
 @app.cell(hide_code=True)
@@ -1410,13 +1369,14 @@ def _(
                 )
             time.sleep(2)
 
-    async def process_request():
+    async def process_request(progress):
         if run.failed:
             raise RuntimeError(
                 "A previous training/export failed. Restart the model with a fresh run ID."
             )
         if run.pending is None:
             step = run.step + 1
+            progress(f"Waiting for the laptop to request step {step}")
             request = wait_message(f"requests/{step:06d}.json", step)
             if request is None:
                 return None
@@ -1445,7 +1405,7 @@ def _(
             tasks = make_prompts(step)
             before = None
             if request.get("probe"):
-                print("Checking a fixed prompt before the update.", flush=True)
+                progress("Checking a fixed prompt before the update")
                 before = (
                     await sample_remote(
                         tasks[:1],
@@ -1455,7 +1415,7 @@ def _(
                         probe=True,
                     )
                 )[0][0]
-            print("Sampling 16 answers from", run.last_identity, flush=True)
+            progress(f"Sampling 16 answers from `{run.last_identity}`")
             started = time.monotonic()
             groups = await sample_remote(tasks, base_url=endpoint, model=run.name, token=token)
             batch = dict(tasks=tasks, groups=groups, sample_s=time.monotonic() - started)
@@ -1476,15 +1436,14 @@ def _(
                     ):
                         raise ValueError("Completion tokens and log-probs must align.")
             try:
+                progress("Training on the sampled token IDs")
                 started = time.monotonic()
-                print("Training on the sampled token IDs.", flush=True)
                 metrics = train_step(batch)
                 metrics.update(train_s=time.monotonic() - started, sample_s=batch["sample_s"])
-                print(
-                    "Training finished. Checking the delta against the served weights.",
-                    flush=True,
+                progress("Comparing weights and encoding the delta", metrics)
+                delta, stats, delta_metrics = export_delta(
+                    step, lambda stage: progress(stage, metrics)
                 )
-                delta, stats, delta_metrics = export_delta(step)
                 metrics.update(delta_metrics)
             except Exception as exc:
                 run.failed = True
@@ -1509,6 +1468,9 @@ def _(
             )
         pending = run.pending
         if not pending["empty"]:
+            progress(
+                f"Uploading {pending['metrics']['wire_mb']:.1f} MiB to CAIOS", pending["metrics"]
+            )
             info = inspect_snapshot(
                 pending["delta"], previous_identity=pending["previous_identity"]
             )
@@ -1531,10 +1493,12 @@ def _(
                 k: pending[k] for k in ("step", "empty", "metrics", "identity", "previous_identity")
             },
         )
+        progress("Waiting for the laptop to verify the serving version", pending["metrics"])
         ack = wait_message(f"acks/{pending['step']:06d}.json", pending["step"])
         if ack is None or ack.get("identity") != pending["identity"]:
             raise ValueError("Laptop did not acknowledge the expected served identity.")
         if pending["probe"] is not None:
+            progress("Checking the fixed prompt after the update", pending["metrics"])
             tasks, endpoint, before = pending["probe"]
             token = os.environ.get("WANDB_API_KEY", "").strip()
             started = time.monotonic()
@@ -1673,9 +1637,13 @@ def _(mo):
     Before the first rollout, the notebook can sit at zero while the laptop creates the
     deployment and verifies the starting weights. Check the laptop terminal for setup errors.
 
-    **Try it.** Set `target_step = 1` and run the cell. Check the first point in **Training
-    progress** and the serving version in the laptop log. For a longer run, raise the target
-    one step at a time.
+    ### Training progress
+
+    **Try it.** Set `target_step = 1` and run the cell. Watch the charts below it.
+    An orange point shows the latest batch while the weights are checked and uploaded.
+    It turns blue when the step is complete and the laptop has verified the serving version.
+    Compare it with the laptop log. Then increase the target one step at a time or run all
+    remaining steps together.
     The target is the total number of steps to finish. Match the final target to the laptop's
     `--steps` argument. To retry an interrupted upload, run the cell with the same target.
     """)
@@ -1683,7 +1651,7 @@ def _(mo):
 
 
 @app.cell
-async def _(mo, os, process_request, run, set_history, wandb_tracker):
+async def _(mo, os, process_request, run, training_panel, wandb_tracker):
     # Try it: set 1 first. For a longer run, increase this up to the configured step count.
     target_step = 0
     mo.stop(target_step == 0, mo.md("Set `target_step = 1` to run the first training step."))
@@ -1697,16 +1665,27 @@ async def _(mo, os, process_request, run, set_history, wandb_tracker):
         not os.environ.get("WANDB_API_KEY", "").strip(),
         mo.callout("Set WANDB_API_KEY in Molab for gateway access.", kind="warn"),
     )
-    # While a delta is pending, its step still needs a serving acknowledgment.
-    completed_steps = run.step - int(run.pending is not None)
-    for _ in mo.status.progress_bar(
-        range(completed_steps, target_step), title="Training", remove_on_exit=True
-    ):
-        # Sample, train, upload the delta, and wait for the laptop to verify the serving version.
-        _metrics = await process_request()
+
+    def _progress(stage, pending=None):
+        # Send output from this cell. Other cells can wait until the whole loop returns.
+        try:
+            mo.output.replace(training_panel(run.history, target_step, stage, pending))
+        except Exception as _error:
+            print(f"{stage} · Chart unavailable ({type(_error).__name__})", flush=True)
+            if pending is not None:
+                print(
+                    f"Loss {pending['loss']:.5f} · Mean reward {pending['reward']:.5f}", flush=True
+                )
+
+    if len(run.history) >= target_step:
+        _progress(f"Serving `{run.last_identity}`")
+    for _ in range(len(run.history), target_step):
+        _metrics = await process_request(_progress)
         if _metrics is None:
+            _progress("The laptop has finished this run")
             break
-        set_history(lambda h, s=run.step, m=_metrics: {**h, s: m})
+        run.history[run.step] = _metrics
+        _progress(f"Serving `{run.last_identity}`")
         if wandb_tracker is not None:
             wandb_tracker.log_step(
                 run.step,
@@ -1714,14 +1693,65 @@ async def _(mo, os, process_request, run, set_history, wandb_tracker):
                 _metrics,
                 empty=_metrics["tensors_changed"] == 0,
             )
-    _completed = run.step - int(run.pending is not None)
-    mo.md(f"**Completed {_completed} training steps.** Serving version: `{run.last_identity}`.")
+    verified_history = run.history.copy()
+    return (verified_history,)
+
+
+@app.cell(hide_code=True)
+def _(alt, mo, verified_history):
+    import pandas as pd
+
+    mo.stop(not verified_history)
+    _history = pd.DataFrame([{"step": s, **m} for s, m in sorted(verified_history.items())])
+    _charts = []
+    for _metric, _title in [
+        ("grad_norm", "Gradient norm"),
+        ("logprob_gap", "Trainer versus engine log-probability gap"),
+    ]:
+        if _metric in _history and _history[_metric].notna().any():
+            _charts.append(
+                alt.Chart(_history[["step", _metric]])
+                .mark_line(point=True)
+                .encode(
+                    x=alt.X("step:O", title="Training step"),
+                    y=alt.Y(f"{_metric}:Q", title=_title, scale=alt.Scale(zero=False)),
+                    tooltip=["step:O", alt.Tooltip(f"{_metric}:Q", title=_title)],
+                )
+                .properties(title=_title, width=560, height=180)
+            )
+    _phases = ["sample_s", "train_s", "delta_s", "verify_s", "upload_s", "hotload_s"]
+    _details = [
+        alt.Chart(
+            _history.melt("step", ["changed_mb", "wire_mb"], var_name="size", value_name="MiB")
+        )
+        .mark_bar()
+        .encode(x="step:O", xOffset="size:N", y="MiB:Q", color="size:N")
+        .properties(title="Verified delta size", width=560, height=180),
+        alt.Chart(
+            _history.melt(
+                "step",
+                [p for p in _phases if p in _history],
+                var_name="stage",
+                value_name="seconds",
+            )
+        )
+        .mark_bar()
+        .encode(x="step:O", y="seconds:Q", color="stage:N")
+        .properties(title="Seconds per stage", width=560, height=180),
+    ]
+    mo.accordion(
+        {
+            **({"Gradient and log-probability diagnostics": mo.vstack(_charts)} if _charts else {}),
+            "Weight sync and timing details": mo.vstack(_details),
+            "Step metrics": mo.ui.table(_history.round(5), selection=None),
+        }
+    )
     return
 
 
 @app.cell(hide_code=True)
-def _(get_history, mo):
-    _observed = get_history()
+def _(mo, verified_history):
+    _observed = verified_history
     mo.stop(not _observed)
     _last_step = max(_observed)
     _last = _observed[_last_step]

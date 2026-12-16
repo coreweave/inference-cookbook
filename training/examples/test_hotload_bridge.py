@@ -124,9 +124,10 @@ def worker(box, *, empty=False, fail_upload_once=False, fail_train=False):
             raise RuntimeError("interrupted after optimizer mutation")
         return {"reward": 0.5}
 
-    def export_delta(step):
+    def export_delta(step, report):
+        report("Checked shard")
         calls.export += 1
-        return Path("delta"), SimpleNamespace(is_empty=empty), {"verified": 2}
+        return Path("delta"), SimpleNamespace(is_empty=empty), {"verified": 2, "wire_mb": 1.0}
 
     def upload_snapshot(info, *, bucket, path_prefix, identity, s3):
         calls.upload += 1
@@ -184,7 +185,12 @@ def worker(box, *, empty=False, fail_upload_once=False, fail_train=False):
         upload_snapshot=upload_snapshot,
     )
     (process_request,) = scope["_"](**args)
-    return lambda: asyncio.run(process_request()), state, calls
+    calls.progress = []
+
+    def progress(stage, metrics=None):
+        calls.progress.append((stage, dict(metrics) if metrics else None))
+
+    return lambda: asyncio.run(process_request(progress)), state, calls
 
 
 def request(box, step=1, previous=None):
@@ -464,7 +470,7 @@ def test_wandb_charts_use_verified_steps_and_allowlisted_metrics():
     metrics["reward"] = 0.75
     tracker.log_step(2, "test-run-v000002", metrics, empty=False)
     payload, kwargs = run.logged[-1]
-    assert kwargs == {"step": 2}
+    assert kwargs == {"step": 2, "commit": True}
     assert payload["delta/compression_ratio"] == 10
     assert payload["charts/delta_size"]["xs"] == [1, 2]
     assert payload["charts/delta_size"]["ys"] == [[100, 100], [10, 10]]
@@ -553,39 +559,50 @@ def test_tutorial_target_counts_acknowledged_steps_across_cell_reruns():
         if condition:
             raise Paused
 
+    frames = []
     mo = SimpleNamespace(
         stop=stop,
         callout=lambda *args, **kwargs: None,
         md=lambda message: None,
-        status=SimpleNamespace(progress_bar=lambda values, **kwargs: values),
+        output=SimpleNamespace(replace=frames.append),
     )
     run = SimpleNamespace(bootstrapped=True, step=1, pending={"step": 1}, last_identity="root")
     completed = []
-    history = {}
+    run.history = {}
 
-    async def process_request():
+    async def process_request(progress):
         if run.pending:
             run.pending = None
         else:
             run.step += 1
         run.last_identity = f"v{run.step}"
         completed.append(run.step)
-        return {"tensors_changed": 1, "reward": 0.5}
-
-    def set_history(update):
-        history.update(update(history))
+        metrics = {"tensors_changed": 1, "loss": -0.02, "reward": 0.5}
+        progress("Uploading", metrics)
+        return metrics
 
     args = dict(
         mo=mo,
         os=SimpleNamespace(environ={"WANDB_API_KEY": "test-key"}),
         process_request=process_request,
         run=run,
-        set_history=set_history,
+        training_panel=lambda history, target, stage, pending: (
+            len(history),
+            target,
+            stage,
+            pending is not None,
+        ),
         wandb_tracker=None,
     )
     asyncio.run(scope["_"](**args))
     assert completed == [1, 2]
-    assert list(history) == [1, 2]
+    assert list(run.history) == [1, 2]
+    assert frames[:4] == [
+        (0, 2, "Uploading", True),
+        (1, 2, "Serving `v1`", False),
+        (1, 2, "Uploading", True),
+        (2, 2, "Serving `v2`", False),
+    ]
     asyncio.run(scope["_"](**args))
     assert completed == [1, 2]
 
@@ -634,6 +651,11 @@ def test_final_probe_after_verified_ack():
         f"{box.prefix}/control/probe.json",
     ]
     assert calls.sample == 3 and calls.train == 1
+    assert (
+        "Checked shard",
+        {"reward": 0.5, "sample_s": metrics["sample_s"], "train_s": metrics["train_s"]},
+    ) in calls.progress
+    assert calls.progress[-1][0] == "Checking the fixed prompt after the update"
     assert metrics["first_logprob_before"] == -1
     assert metrics["first_logprob_after"] == -3
     assert metrics["same_tokens"]
@@ -651,6 +673,22 @@ def notebook_cell(definition):
     scope = {}
     exec(compile(ast.Module([cell], []), "hotload_notebook.py", "exec"), scope)
     return scope["_"]
+
+
+def test_live_charts_distinguish_a_pending_measurement_from_a_verified_step():
+    pytest.importorskip("altair")
+    mo = SimpleNamespace(md=str, vstack=list, hstack=lambda charts, **kw: charts)
+    _, panel = notebook_cell("training_panel")(mo)
+    assert "first training batch" in panel({}, 3, "Sampling")[1]
+    history = {1: {"loss": 0, "reward": 0.25}}
+    header, charts = panel(history, 3, "Checking", {"loss": -0.02, "reward": 0.5})
+    assert "1 of 3 steps verified" in header
+    assert len(charts) == 2
+    for chart in charts:
+        rows = chart.to_dict()["data"]["values"]
+        assert [row["status"] for row in rows] == ["Verified", "Pending"]
+        assert rows[1]["step"] == 2
+    assert list(history) == [1]
 
 
 def test_bf16_training_and_gradient_release():
