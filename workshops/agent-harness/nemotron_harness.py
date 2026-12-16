@@ -25,36 +25,44 @@ def _():
 
 @app.cell(hide_code=True)
 def _(mo):
-    mo.vstack(
-        [
-            mo.md("""
-        # Can Nemotron finish in three turns?
+    mo.md("""
+    # Can Nemotron finish in three turns?
 
-        A directory names a proposed city. A bulletin lists the real hosts by event code.
-        **Get a correct, cited answer within 640 tokens.** You can change the harness,
-        the code that manages each turn. The model weights stay fixed.
-        """),
-            mo.mermaid("""
-        flowchart LR
-            Q[Question] --> H[Harness]
-            H -->|History + optional reminder| M[Forge Serverless • Nemotron]
-            M -->|OPEN| P[Local pages]
-            P -->|Format and check size| H
-            M -->|SUBMIT| G[Check city and citation]
-            H -->|Out of turns or space| Z[No submission]
-        """),
-            mo.md("""
-        **Live lab** · Run Nemotron 3.5 Lightning on CoreWeave Forge Serverless.
-        Molab runs the harness, fictional archive and grader on CPU. Each click on
-        **Run agent** sends up to three metered requests. Editing code and moving
-        controls are free.
+    A directory names a proposed city. A bulletin lists the real hosts by event code.
+    **Get a correct, cited answer within 640 tokens.** You can change the harness,
+    the code that manages each turn. The model weights stay fixed.
+    """)
 
-        **Setup** · Use the masked key field below or set `WANDB_API_KEY` privately.
-        Keep keys out of cells and outputs. Without a key or credits, choose
-        **Replay**. The charts use saved runs so everyone can compare the same six tasks.
-        """),
-        ]
-    )
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.mermaid("""
+    flowchart LR
+        Q[Question] --> H[Harness]
+        H -->|History + optional reminder| M[Forge Serverless • Nemotron]
+        M -->|OPEN| P[Local pages]
+        P -->|Format and check size| H
+        M -->|SUBMIT| G[Check city and citation]
+        H -->|Out of turns or space| Z[No submission]
+    """)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    **Where does inference run?** CoreWeave Forge Serverless runs the frozen
+    Nemotron 3.5 Lightning model on GPUs. Keep Molab on **CPU** for the harness,
+    fictional pages, grader and charts. Each click on **Run agent** sends up to
+    three metered requests. Editing code and changing settings are free.
+
+    **Setup** · Enter your [Forge key](https://forge.coreweave.com/authorize)
+    in the masked field and press Enter, or set `WANDB_API_KEY` privately.
+    Use a trusted session, keep keys out of cells and outputs, and clear the
+    field before handing over the session.
+
+    **No key or credits?** Choose **Replay · Forge**. Replay uses the original
+    rules. The charts use saved runs so everyone can compare the same six tasks.
+    """)
 
 
 @app.cell(hide_code=True)
@@ -323,6 +331,24 @@ def _(json, mo):
 
 
 @app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    ## 1 · Run the agent
+
+    The agent must use **A** for the event code and **B** for the final host.
+    It may open calendar **C** if time permits. Each action costs a turn,
+    including `SUBMIT city [source]`.
+
+    **Predict, then run.** Start with Nightjar and the reminder on.
+
+    1. Compare **Full 640** and **Full 1024**. Did the agent receive page B?
+    2. Compare **First 640** and **Clean 640**. First takes the beginning of each
+       page. Clean filters by section. Which version kept the host entry?
+    3. Turn off the reminder with **Clean 640**. Which action changed?
+    """)
+
+
+@app.cell(hide_code=True)
 def _(events, mo, settings):
     source = mo.ui.radio(
         ["Live · Forge Serverless", "Replay · Forge", "Replay · original GPU"],
@@ -337,31 +363,20 @@ def _(events, mo, settings):
         settings, value="Full 640", inline=True, label="Page format and token limit"
     )
     cue = mo.ui.switch(value=True, label="Remind the agent to submit on turn three")
-    mo.vstack(
-        [
-            mo.md("""
-        ## 1 · Run the agent
-
-        The agent must use **A** for the event code and **B** for the final host.
-        It may open calendar **C** if time permits. Each action costs a turn,
-        including `SUBMIT city [source]`.
-
-        **Predict, then run.** Try Full 640, Full 1024, First 640 and Clean 640 with
-        the reminder on. First takes the beginning of each page. Clean filters
-        by section. Turn off the reminder with Clean. Which action changed?
-        """),
-            source,
-            task,
-            view,
-            cue,
-            mo.md("""
-        **Change the live harness.** With Clean 640, change `keep_block` to
-        `return True` and run the cell, then click **Run agent**. Restore the
-        filter and try a different reminder. Replay always uses the original rules.
-        """),
-        ]
-    )
+    mo.vstack([source, task, view, cue])
     return cue, source, task, view
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    **Change the live harness.** Select **Clean 640** and turn the reminder on.
+    In the next cell, change `keep_block` to `return True`. Press **Shift+Enter**,
+    then click **Run agent**. Which page no longer fits?
+
+    Restore `return tag == "article"` and run again. Then try a different
+    `reminder_text`. Inspect the exact chat messages to see what Forge received.
+    """)
 
 
 @app.cell
@@ -512,15 +527,7 @@ def _(cue, episode, mo, os, session_key, source, task, view):
     if os.getenv("WANDB_API_KEY", "").strip():
         _controls.append(mo.md("Using WANDB_API_KEY from the runtime."))
     else:
-        _controls.extend(
-            [
-                mo.md(
-                    "Use your own [Forge key](https://forge.coreweave.com/authorize) only in a trusted session. "
-                    "The key is available to this kernel. Clear it before handing over the session."
-                ),
-                session_key,
-            ]
-        )
+        _controls.append(session_key)
     mo.vstack([*_controls, run_agent]) if _live else mo.md(
         "**Replay active** · Select any setting to inspect its saved trace. No requests are sent."
     )
@@ -689,6 +696,17 @@ def _(
 
 
 @app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    ### Forge recordings · Where did the tokens go?
+
+    Each bar counts the prompt, tool messages and generated actions up to the stop.
+    Purple marks show the workshop limit. The orange bar estimates the rejected
+    prompt. It was never billed. Forge counts the full chat on each call.
+    """)
+
+
+@app.cell(hide_code=True)
 def _(alt, cue, mo, records, settings, task):
     _rows = [records[task.value, _s, cue.value] for _s in settings]
     _data = [
@@ -724,26 +742,20 @@ def _(alt, cue, mo, records, settings, task):
         chart_selection=False,
         legend_selection=False,
     )
-    mo.vstack(
-        [
-            mo.md(f"""
-        ### Forge recordings · Where did the tokens go?
-
-        **{task.value} · Reminder {"on" if cue.value else "off"}** · Purple marks show the limit.
-        Each bar counts the prompt, tool messages and generated actions up to the stop.
-        The orange bar estimates the rejected prompt. It was never billed.
-        The limits are rules of this workshop. Forge counts the full chat on each call.
-        """),
-            budget_chart,
-            mo.md("""
-        A full bulletin costs **332 tokens**. First and Clean each cost **82**.
-        Compare the two excerpts. Which 82 tokens would you send?
-        For a harder case, try **Moonfern Design Week** with First 640 and the
-        reminder on. Compare your last action with the saved Forge and GPU runs.
-        """),
-        ]
-    )
+    _label = f"{task.value} · Reminder {'on' if cue.value else 'off'}"
+    mo.vstack([mo.md(f"**{_label}**"), budget_chart])
     return (budget_chart,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    A full bulletin costs **332 tokens**. First and Clean each cost **82**.
+    Compare the two excerpts. Which 82 tokens would you send?
+
+    For a harder case, try **Moonfern Design Week** with First 640 and the
+    reminder on. Compare your last action with the saved Forge and GPU runs.
+    """)
 
 
 @app.cell(hide_code=True)
@@ -799,7 +811,16 @@ def _(inspect_run, records, reward, settings, events):
 
 
 @app.cell(hide_code=True)
-def _(alt, json, mo, runs, scores):
+def _(mo):
+    mo.md("""
+    **Recorded Forge sweep · Counts out of six attempts** · On and off refer to the reminder.
+    Evidence counts delivered host entries reconstructed from the corpus.
+    The next three columns use recorded grades. Only the last uses your rule.
+    """)
+
+
+@app.cell(hide_code=True)
+def _(alt, mo, scores):
     _metrics = list(scores[0])[1:]
     _data = [
         {"Run": row["Setting"], "Metric": key, "Count": row[key]}
@@ -836,27 +857,26 @@ def _(alt, json, mo, runs, scores):
         chart_selection=False,
         legend_selection=False,
     )
-    mo.vstack(
-        [
-            mo.md("""
-        **Recorded Forge sweep · Counts out of six attempts** · On and off refer to the reminder.
-        Evidence counts delivered host entries reconstructed from the corpus.
-        The next three columns use recorded grades. Only the last uses your rule.
-        """),
-            score_chart,
-            mo.md("""
-        Read each row from left to right. For accuracy over attempts, divide **Right city**
-        by six. For accuracy among submissions, divide by **Submitted**. When nobody
-        submits, the second rate is undefined.
-        """),
-            mo.download(
-                data=json.dumps(runs, ensure_ascii=False, indent=2).encode(),
-                filename="nemotron-forge-runs.json",
-                label="Download 48 Forge records",
-            ),
-        ]
-    )
+    mo.vstack([score_chart])
     return (score_chart,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    Read each row from left to right. For accuracy over attempts, divide **Right city**
+    by six. For accuracy among submissions, divide by **Submitted**. When nobody
+    submits, the second rate is undefined.
+    """)
+
+
+@app.cell(hide_code=True)
+def _(json, mo, runs):
+    mo.download(
+        data=json.dumps(runs, ensure_ascii=False, indent=2).encode(),
+        filename="nemotron-forge-runs.json",
+        label="Download 48 Forge records",
+    )
 
 
 @app.cell(hide_code=True)
@@ -1076,19 +1096,22 @@ def _(
                 show_download=False,
             ),
             mo.accordion({"Inspect the proposed bulletin": mo.md(proposed or "Empty")}),
-            mo.md("""
-        **Check the history.** ID 11 ends the action. Dropping it puts the first token
-        of the tool message in its place.
-        """),
-            mo.md("""
-        **Break your fix.** Toggle each switch separately. Can a smaller prompt be
-        invalid? Can a page fit and still lose its evidence? Try keeping the footer
-        while dropping navigation. The simulation checks the proposed input only.
-        A new model run would be needed to measure its answer.
-        """),
         ]
     )
     return blocks, has_entry, history_size, intact, prefix, proposed, required
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    **Check the history.** ID 11 ends the action. Dropping it puts the first token
+    of the tool message in its place.
+
+    **Break your fix.** Toggle each switch separately. Can a smaller prompt be
+    invalid? Can a page fit and still lose its evidence? Try keeping the footer
+    while dropping navigation. The simulation checks the proposed input only.
+    A new model run would be needed to measure its answer.
+    """)
 
 
 @app.cell(hide_code=True)
