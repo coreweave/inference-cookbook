@@ -1,4 +1,6 @@
-# Reinforcement Learning with Nemotron and the Hot-Load API on CoreWeave Forge
+# Keep Nemotron Live While It Learns
+
+**Reinforcement learning with the Hot-Load API on CoreWeave Forge**
 
 Train [NVIDIA Nemotron 3.5 Lightning 30B-A3B in BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/tree/a9904d24bcc1d289a1950fa9d2b978c47cf903b9)
 on one RTX Pro 6000 Blackwell in Molab. Serve the same weights on one 80 GB H100.
@@ -96,10 +98,8 @@ is under the ignored `.cwtrain-laptop/` directory; treat it as local credential 
 
 ## Learn the system first
 
-The notebook opens with a system diagram and explanations of Dedicated Inference, gateways,
-replicas, cwtrain, snapshots, and hot-loads. Run the two visible code experiments before setting
-credentials: rebuild a small XOR delta and test a simulated serving-version barrier. They need
-no GPU or account. Edit the inputs and rerun each cell to check your predictions.
+Start with the system diagram to see where each part of the workshop runs.
+Then try the first two experiments. You can run both without a GPU or an account.
 
 The later exercises inspect a real tokenized prompt and ask you to read the training loop and
 laptop hot-load calls. The default run has one step. Choose more steps in the settings before starting the driver to compare the native charts over time.

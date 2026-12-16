@@ -34,7 +34,7 @@ import marimo
 __generated_with = "0.25.2"
 app = marimo.App(
     width="medium",
-    app_title="Reinforcement Learning with Nemotron and the Hot-Load API on CoreWeave Forge",
+    app_title="Keep Nemotron Live While It Learns",
 )
 
 
@@ -73,90 +73,82 @@ def _():
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    # Reinforcement Learning with Nemotron and the Hot-Load API on CoreWeave Forge
+    # Keep Nemotron Live While It Learns
 
-    **Train in Molab and hot-load each weight update into Dedicated Inference so the next
-    rollouts use the latest policy.**
+    **Reinforcement learning with the Hot-Load API on CoreWeave Forge**
 
-    You may already know the RL loop: sample answers, score them, and update the policy.
-    This tutorial adds one new idea: the trainer and the service that samples answers can
-    run on different GPUs. A **hot-load** lets that service use updated weights without
-    creating a new deployment for every training step.
-
-    We will update **Nemotron 3.5 Lightning 30B-A3B** in BF16. This mixture-of-experts model
-    routes each token through a subset of its weights. The full model still needs about 59 GiB.
-    We use four arithmetic questions so you can inspect the rewards without a search API.
-
-    **Challenge** · If a 63 GB model produces a 128 MB update, which takes longer, training,
-    exporting the delta, or installing it? Make a prediction and check the stage chart.
-
-    **Your route through the tutorial**
-
-    1. Explore weights and serving versions with two experiments. No credentials or GPU required.
-    2. Set up Molab, Dedicated Inference, and CAIOS for your run.
-    3. Load the model, sample answers, train, and inspect the loss and reward charts.
-    4. Follow one delta from the trainer to the serving replicas. Then clean up.
-
-    Open code with the pencil icon in Molab. Read each visible Python cell, change the line
-    marked **Try it**, and use that cell's Run control. Use the forms to enter settings and
-    secrets. The Python cells below control when you load weights, upload files, and train.
-    On a fresh copy, the cloud action cells start disabled so you can read and experiment first.
+    You’ll train **Nemotron 3.5 Lightning** on math problems in Molab. After each step,
+    you’ll update the model on **Dedicated Inference** without restarting the service.
+    Watch the live charts to see how loss and reward change from one batch to the next.
     """)
     return
 
 
 @app.cell(hide_code=True)
 def _(mo):
-    mo.md(r"""
-    ## The three building blocks
+    # Keep the diagram self-contained so it renders before any cloud setup.
+    _data, _control = "#3785df", "#9370d8"
 
-    **Dedicated Inference** is a model-serving deployment with GPUs assigned to it.
-    You send prompts to its gateway and receive completions. A **gateway** is the front door:
-    it checks authentication and routes requests to the deployment. A **replica** is one
-    running copy of the model. This tutorial uses one replica to keep the system small.
+    def _card(x, y, name, hardware, task, color):
+        return f"""
+        <g transform="translate({x} {y})">
+          <rect width="240" height="104" rx="14" fill="{color}" fill-opacity=".09"
+                stroke="{color}" stroke-opacity=".7" stroke-width="1.5"/>
+          <text x="120" y="25" font-size="13" font-weight="600"
+                letter-spacing="1.2" opacity=".78">{hardware}</text>
+          <text x="120" y="56" font-size="21" font-weight="700">{name}</text>
+          <text x="120" y="83" font-size="16">{task}</text>
+        </g>"""
 
-    **cwtrain** is the Python library that connects training to Dedicated Inference.
-    It helps sample exact tokens and their log-probabilities, prepare weight snapshots,
-    upload them, and call the hot-load API.
+    def _step(x, y, n, label, color):
+        badge = "#2067bd" if color == _data else "#7650b8"
+        return f"""
+        <g transform="translate({x} {y})">
+          <circle r="12" fill="{badge}"/>
+          <text y="5" font-size="15" font-weight="700" fill="white">{n}</text>
+          <text x="20" y="5" text-anchor="start" font-weight="500">{label}</text>
+        </g>"""
 
-    **The hot-load API** tells an existing deployment to load a weight snapshot already
-    stored in object storage. Uploading a snapshot does **not** change the serving model.
-    You must trigger the load, wait for it, and check which version the replicas serve.
-
-    In this tutorial, the trainer runs in **Molab**. A small control program runs on your
-    **laptop** and makes the management API calls. That program can also run on a devbox.
-    The CoreWeave platform key stays with that program.
+    _system = mo.Html(f"""
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 366"
+         width="100%" role="img" aria-label="One training step with Nemotron"
+         font-family="system-ui, sans-serif" font-size="16" fill="currentColor"
+         text-anchor="middle">
+      <desc>Molab sends prompts to Dedicated Inference, scores the answers, trains,
+      and uploads weight changes to CAIOS. The laptop sees the update in CAIOS and
+      triggers a hot-load. Dedicated Inference reads the changes from CAIOS.
+      The laptop verifies the new version before the next batch.</desc>
+      <defs>
+        <marker id="weight-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3"
+                orient="auto"><path d="M0 0 L6 3 L0 6 Z" fill="{_data}"/></marker>
+        <marker id="control-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3"
+                orient="auto"><path d="M0 0 L6 3 L0 6 Z" fill="{_control}"/></marker>
+      </defs>
+      {_card(4, 5, "Molab", "1 × RTX PRO 6000", "Score answers and train", _data)}
+      {_card(476, 5, "Dedicated Inference", "1 × H100", "Generate answers", _data)}
+      {_card(4, 257, "CAIOS", "S3 OBJECT STORAGE", "Store weights and status", _data)}
+      {_card(476, 257, "Laptop", "CPU", "Verify the new version", _control)}
+      <g fill="none" stroke-width="2.3">
+        <g stroke="{_data}" marker-end="url(#weight-arrow)">
+          <path d="M252 47 H468"/>
+          <path d="M468 68 H252"/>
+          <path d="M124 117 V160 M124 206 V249"/>
+          <path d="M249 252 L325 205 M395 161 L471 114"/>
+        </g>
+        <g stroke="{_control}" stroke-dasharray="7 5" marker-end="url(#control-arrow)">
+          <path d="M252 309 H468"/>
+          <path d="M596 249 V206 M596 160 V117"/>
+        </g>
+      </g>
+      {_step(299, 26, 1, "Send prompts", _data)}
+      <text x="360" y="95">Return answers</text>
+      {_step(54, 183, 2, "Upload changes", _data)}
+      {_step(296, 286, 3, "Update ready", _control)}
+      {_step(537, 183, 4, "Start hot-load", _control)}
+      {_step(298, 183, 5, "Load changes", _data)}
+    </svg>
     """)
-    return
-
-
-@app.cell(hide_code=True)
-def _(mo):
-    mo.vstack(
-        [
-            mo.md("## Where does each part run?"),
-            mo.mermaid("""
-        flowchart TB
-            M["Molab - RTX Pro 6000<br/>Sample, score, train<br/>Native training charts"]
-            L["Laptop - CPU<br/>Create and delete deployment<br/>Trigger, wait, verify"]
-            S[("CAIOS / S3<br/>Weights and step messages")]
-            F["CoreWeave Forge - one H100<br/>Gateway and one replica"]
-            M <-->|Rollouts: W and B key| F
-            M -->|Upload weights| S
-            S -->|Read weights| F
-            L -->|CoreWeave API key| F
-            L <-->|Step messages| S
-        """),
-            mo.md("""
-        **One iteration:** sample from version A → train → upload delta B → hot-load B →
-        verify B on every replica → sample the next batch.
-
-        CAIOS means **CoreWeave AI Object Storage**. It provides an S3-compatible API.
-        Here it stores both model files and small JSON messages between the two programs.
-        W&B records training metrics; the charts inside this notebook are native plots.
-        """),
-        ]
-    )
+    mo.vstack([mo.md("## How one training step works"), _system])
     return
 
 
