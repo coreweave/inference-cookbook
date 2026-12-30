@@ -105,7 +105,7 @@ def test_the_launcher_stops_before_any_download_when_no_module_has_the_helpers(m
     package.__path__ = []
     package.legacy = types.ModuleType(f"{UTILS}.legacy")  # moved again: nothing where we look
     message = stop_message(load_launcher(monkeypatch, package), monkeypatch)
-    assert re.search(r"no exec_command_cpu, .*ExecuteTrainConfig.*radixark/miles:v0\.2\.0", message)
+    assert re.search(r"no exec_command_cpu, .*ExecuteTrainConfig.*radixark/miles:v0\.2\.1", message)
 
 
 def test_the_launcher_stops_with_the_pinned_image_when_command_utils_is_gone(monkeypatch) -> None:
@@ -343,7 +343,7 @@ def test_run_trainer_hands_the_model_and_its_source_to_the_launcher() -> None:
 
 
 def test_conversion_can_use_a_separate_release_directory(tmp_path, monkeypatch):
-    converted = tmp_path / "converted-v020"
+    converted = tmp_path / "converted-v021"
     result = launched_train(tmp_path, monkeypatch, "--conversion-dir", str(converted))
     assert result["conversion"]["dir_dst"] == str(converted)
     assert f"--ref-load {converted}/Qwen3-4B_torch_dist " in result["train_args"]

@@ -42,7 +42,7 @@ problem solved with Dedicated Inference, with its results. The [examples](#examp
 
 | Recipe | Framework | Algorithm | Upstream changes | Tested with |
 | --- | --- | --- | --- | --- |
-| [miles](training/recipes/miles/README.md) | [miles](https://github.com/radixark/miles) | GRPO, synchronous or one step ahead | None: miles calls the `cwtrain` hook after each weight sync | `radixark/miles:v0.1.1` |
+| [miles](training/recipes/miles/README.md) | [miles](https://github.com/radixark/miles) | GRPO, synchronous or one step ahead | Small patches, applied by the launcher, for external rollouts, fresh DI resume checks, worker tracking, and GLM-5.3-Flash serving dtypes | `radixark/miles:v0.2.1` |
 | [slime](training/recipes/slime/README.md) | [slime](https://github.com/THUDM/slime) | GRPO | Three small patches, applied by the launcher, so slime publishes weights without inference engines of its own | slime `8ee9c1e` |
 | [NeMo-RL](training/recipes/nemo-rl/README.md) | [NeMo-RL](https://github.com/NVIDIA-NeMo/RL) | GRPO, with NeMo-RL's math environment or a Gym environment that an example brings | Patches, applied by the launcher, that register the `coreweave` backend and optional Gym rollouts | NeMo-RL `v0.7.0` |
 | [Axolotl SFT](training/recipes/axolotl-sft/README.md) | [Axolotl](https://github.com/axolotl-ai-cloud/axolotl) | SFT, full or LoRA (merged) | None: stock `axolotl train`; cwtrain publishes the result as a full snapshot | Axolotl `v0.20.0` |

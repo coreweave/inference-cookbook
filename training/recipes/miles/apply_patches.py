@@ -15,7 +15,7 @@ def main() -> None:
     parser.add_argument("--miles-dir", type=Path, default=Path("/root/miles"))
     parser.add_argument("--patch-dir", type=Path, default=Path(__file__).parent / "patches")
     args = parser.parse_args()
-    apply_patches(args.miles_dir, require_patches(args.patch_dir), tested="miles v0.2.0")
+    apply_patches(args.miles_dir, require_patches(args.patch_dir), tested="miles v0.2.1")
 
 
 if __name__ == "__main__":

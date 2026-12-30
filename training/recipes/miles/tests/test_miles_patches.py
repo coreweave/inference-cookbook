@@ -21,7 +21,7 @@ def patched(tmp_path, name, source, patch):
     path = tmp_path / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(source)
-    apply_patches(tmp_path, [PATCHES / patch], tested="miles v0.2.0")
+    apply_patches(tmp_path, [PATCHES / patch], tested="miles v0.2.1")
     return runpy.run_path(str(path))
 
 
@@ -90,3 +90,50 @@ class TensorboardBackend(TrackingBackend):
     else:
         asyncio.run(close())
     assert codes == [expected]
+
+
+@pytest.mark.parametrize(
+    ("hook", "has_ckpt", "expected_calls"),
+    [
+        ("cwtrain.integrations.slime.hook", True, 1),
+        ("cwtrain.integrations.slime.hook", False, 0),
+        (None, True, 0),
+        ("other.hook", True, 0),
+    ],
+)
+def test_disk_delta_resume_patch_validates_only_coreweave_resumes(
+    tmp_path, monkeypatch, hook, has_ckpt, expected_calls
+):
+    ckpt_dir = tmp_path / "hf"
+    ckpt_dir.mkdir()
+    namespace = patched(tmp_path, "miles/utils/arguments.py", '''
+import os
+
+
+def _holds_training_checkpoint(load_dir, *, ckpt_step):
+    return load_dir == "/work/ckpt" and ckpt_step == 12
+
+
+def validate(args):
+    if args.update_weight_transfer_mode == "disk-delta":
+        assert os.path.isdir(args.hf_checkpoint), (
+            "--update-weight-transfer-mode=disk-delta requires --hf-checkpoint to be a local directory: "
+            "the baseline snapshot is seeded from its safetensors bytes."
+        )
+
+    if args.update_weight_transfer_mode == "tpu-sync":
+        assert (
+            args.train_backend == "torchtitan"
+        )
+''', "0003-resume-with-fresh-di-chain.patch")
+    calls = []
+    monkeypatch.setitem(sys.modules, "coreweave_resume", SimpleNamespace(validate_resume=calls.append))
+    args = SimpleNamespace(
+        update_weight_transfer_mode="disk-delta",
+        hf_checkpoint=str(ckpt_dir),
+        custom_update_weight_post_write_path=hook,
+        requested_load="/work/ckpt" if has_ckpt else None,
+        ckpt_step=12,
+    )
+    namespace["validate"](args)
+    assert len(calls) == expected_calls
