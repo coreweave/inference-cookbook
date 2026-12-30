@@ -30,5 +30,5 @@ kubectl --context "$CTX" -n "$NS" create configmap "$KIT" \
   --from-file=apply_patches.py="$HERE/../apply_patches.py" \
   ${patch_args[@]+"${patch_args[@]}"} \
   --from-file=run_hotload.py="$HERE/../run_hotload.py" \
-  --dry-run=client -o yaml | kubectl --context "$CTX" apply -f -
+  --dry-run=client -o yaml | kubectl --context "$CTX" apply --server-side --field-manager=cwtrain-kit -f -
 echo "$KIT updated in $CTX/$NS with $(basename "$WHEEL")"

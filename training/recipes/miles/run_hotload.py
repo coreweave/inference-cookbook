@@ -61,7 +61,7 @@ from cwtrain.integrations.rollout import refuse_rollout_loop_flags
 from cwtrain.integrations.slime import TRAINER_TIMELINE_ARGS
 
 DAPO = "zhuzilin/dapo-math-17k"
-PINNED_IMAGE = "radixark/miles:v0.2.0"
+PINNED_IMAGE = "radixark/miles:v0.2.1"
 HELPERS = (
     "exec_command_cpu", "hf_download_dataset", "convert_checkpoint", "execute_train", "ExecuteTrainConfig",
     "repo_base_dir",

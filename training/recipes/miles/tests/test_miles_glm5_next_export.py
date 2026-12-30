@@ -18,7 +18,7 @@ from cwtrain.integrations.launch import apply_patches
 
 GLM5_NEXT_SOURCE = '''"""Upstream GLM-5.3-Flash exporter snippet.
 
-can be emitted as one `hc_*_scale` tensor.
+can be emitted as one `hc_*_scale` tensor. Names are the checkpoint's: the text stack under `model.language_model.`.
 """
 
 import re
@@ -87,6 +87,13 @@ def _convert_hc_scale(layer_idx: str, site: str, alpha_name: str, param: torch.T
 
 
 def convert_glm5_next_to_hf(args, name, param):
+    return [
+        (hf_name.replace("model.", "model.language_model.", 1) if hf_name.startswith("model.") else hf_name, tensor)
+        for hf_name, tensor in _convert_text_stack(args, name, param)
+    ]
+
+
+def _convert_text_stack(args, name, param):
     match = _LAYER_PATTERN.match(name)
     if match:
         layer_idx, rest = match.groups()
@@ -115,6 +122,10 @@ or _HC_SUFFIX_MAPPING.get(rest)
 INIT_SOURCE = """from .glm5_next import convert_glm5_next_to_hf
 
 
+def convert_to_hf_names(args, model_name, name, param) -> list[str]:
+    return [hf_name for hf_name, _ in _convert_to_hf_core(args, model_name, name, param)]
+
+
 def _convert_to_hf_core(args, model_name, name, param):
     model_name = model_name.lower()
     if model_name in {"musesparkconfig", "muse_spark"}:
@@ -135,23 +146,25 @@ def _convert_to_hf_core(args, model_name, name, param):
 class FakeTensor:
     """Minimal tensor stand-in supporting dtype conversion, chunk, and reshape."""
 
-    def __init__(self, data, dtype: str = "float32"):
+    def __init__(self, data, dtype: str = "float32", *, is_meta: bool = False):
         self.data = data
         self.dtype = dtype
+        self.is_meta = is_meta
 
     def to(self, *, dtype: str) -> FakeTensor:
-        return FakeTensor(self.data, dtype=dtype)
+        return FakeTensor(self.data, dtype=dtype, is_meta=self.is_meta)
 
     def chunk(self, count: int, dim: int = 0) -> tuple[FakeTensor, ...]:
         assert dim == 0
         step = len(self.data) // count
         return tuple(
-            FakeTensor(self.data[i * step : (i + 1) * step], dtype=self.dtype) for i in range(count)
+            FakeTensor(self.data[i * step : (i + 1) * step], dtype=self.dtype, is_meta=self.is_meta)
+            for i in range(count)
         )
 
     def reshape(self, *shape: int) -> FakeTensor:
         assert shape == (1,)
-        return FakeTensor([self.data], dtype=self.dtype)
+        return FakeTensor([self.data], dtype=self.dtype, is_meta=self.is_meta)
 
 
 def _install_fake_runtime(
@@ -196,7 +209,7 @@ def patched_exporter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     (pkg_dir / "__init__.py").write_text(INIT_SOURCE)
 
     patch = Path(__file__).resolve().parents[1] / "patches/0005-glm5-next-serving-export.patch"
-    apply_patches(tmp_path, [patch], tested="miles v0.2.0")
+    apply_patches(tmp_path, [patch], tested="miles v0.2.1")
 
     shard_dtypes: dict[Path, dict[str, str]] = {}
     _install_fake_runtime(monkeypatch, shard_dtypes)
@@ -304,12 +317,16 @@ def test_canonical_hf_names_for_glm_specific_and_shared_weights(patched_exporter
         [(actual_name, _)] = convert(None, megatron_name, FakeTensor([0.5]))
         assert actual_name == expected_name
 
-    # Unexpected namespace is rejected rather than silently rewritten
-    patched_exporter.delegated["module.module.vision.weight"] = [
-        ("model.vision_tower.weight", FakeTensor([0.5]))
-    ]
-    with pytest.raises(ValueError, match="Unexpected GLM-5.3-Flash text export name"):
-        convert(None, "module.module.vision.weight", FakeTensor([0.5]))
+
+def test_convert_to_hf_names_skips_checkpoint_io_for_meta_tensors(patched_exporter):
+    args = SimpleNamespace(backend=SimpleNamespace(), hf_checkpoint="org/hub-model-id")
+    names = patched_exporter.init.convert_to_hf_names(
+        args,
+        "glm5_next",
+        "module.module.decoder.layers.0.self_attention_hyper_connection.mapping_proj.weight",
+        FakeTensor([], dtype="float32", is_meta=True),
+    )
+    assert names == ["model.language_model.layers.0.hc_attn_fn"]
 
 
 @pytest.mark.parametrize(

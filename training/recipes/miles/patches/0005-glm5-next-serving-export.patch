@@ -1,7 +1,20 @@
+--- a/miles/backends/megatron_utils/megatron_to_hf/__init__.py
++++ b/miles/backends/megatron_utils/megatron_to_hf/__init__.py
+@@ -65,7 +65,9 @@ def _convert_to_hf_core(args, model_name, name, param):
+     if model_name in {"musesparkconfig", "muse_spark"}:
+         converted_named_tensors = convert_muse_spark_1x_to_hf(args, name, param)
+     elif "glm5_next" in model_name or "glm5next" in model_name:
+-        converted_named_tensors = convert_glm5_next_to_hf(args.backend, name, param)
++        converted_named_tensors = convert_glm5_next_to_hf(
++            args.backend, name, param, hf_checkpoint=getattr(args, "hf_checkpoint", None)
++        )
+     elif (
+         "glm4moelite" in model_name
+         or "deepseekv3" in model_name
 --- a/miles/backends/megatron_utils/megatron_to_hf/glm5_next.py
 +++ b/miles/backends/megatron_utils/megatron_to_hf/glm5_next.py
-@@ -5,7 +5,10 @@
- can be emitted as one `hc_*_scale` tensor.
+@@ -5,7 +5,10 @@ DSA indexer names are mapped here, not in `convert_deepseekv3_to_hf`, so its rop
+ can be emitted as one `hc_*_scale` tensor. Names are the checkpoint's: the text stack under `model.language_model.`.
  """
  
 +import json
@@ -11,15 +24,12 @@
  
  import torch
  
-@@ -67,29 +70,84 @@
-         return []
-     _hc_scale_buffers.pop((layer_idx, site))
-     scale = torch.cat([buffer[name].reshape(1) for name in _HC_ALPHA_ORDER])
--    return [(f"model.layers.{layer_idx}.{_HC_SITE_TO_SCALE[site]}", scale)]
-+    return [(f"model.language_model.layers.{layer_idx}.{_HC_SITE_TO_SCALE[site]}", scale)]
+@@ -70,11 +73,72 @@ def _convert_hc_scale(layer_idx: str, site: str, alpha_name: str, param: torch.T
+     return [(f"model.layers.{layer_idx}.{_HC_SITE_TO_SCALE[site]}", scale)]
  
  
 -def convert_glm5_next_to_hf(args, name, param):
+-    return [
 +# Megatron keeps these projections in FP32 for training. The serving checkpoint
 +# determines their serialized dtype independently of the training precision.
 +_TRAINING_FP32_PROJECTIONS = {
@@ -38,7 +48,7 @@
 +
 +
 +def _as_serving_projection(location, name: str, tensor: torch.Tensor) -> torch.Tensor:
-+    if not location:
++    if not location or getattr(tensor, "is_meta", False):
 +        return tensor
 +    checkpoint = Path(location)
 +    shards = _hf_weight_map(checkpoint)
@@ -61,58 +71,31 @@
 +    return tensor.to(dtype=floating[dtype])
 +
 +
++def _is_training_fp32_projection(hf_name: str) -> bool:
++    parts = hf_name.split(".", 4)
++    return (
++        len(parts) == 5
++        and parts[:3] == ["model", "language_model", "layers"]
++        and parts[4] in _TRAINING_FP32_PROJECTIONS
++    )
++
++
 +def convert_glm5_next_to_hf(args, name, param, *, hf_checkpoint=None):
-     match = _LAYER_PATTERN.match(name)
-     if match:
-         layer_idx, rest = match.groups()
- 
-         hf_suffix = _KDA_SUFFIX_MAPPING.get(rest) or _INDEXER_SUFFIX_MAPPING.get(rest) or _HC_SUFFIX_MAPPING.get(rest)
-         if hf_suffix is not None:
--            return [(f"model.layers.{layer_idx}.{hf_suffix}", param)]
-+            key = f"model.language_model.layers.{layer_idx}.{hf_suffix}"
-+            if hf_suffix in _TRAINING_FP32_PROJECTIONS:
-+                param = _as_serving_projection(hf_checkpoint, key, param)
-+            return [(key, param)]
- 
-         if rest == "self_attention.kda.conv1d.weight":
-             q_conv, k_conv, v_conv = param.chunk(3, dim=0)
-             return [
--                (f"model.layers.{layer_idx}.self_attn.q_conv1d.weight", q_conv),
--                (f"model.layers.{layer_idx}.self_attn.k_conv1d.weight", k_conv),
--                (f"model.layers.{layer_idx}.self_attn.v_conv1d.weight", v_conv),
-+                (f"model.language_model.layers.{layer_idx}.self_attn.q_conv1d.weight", q_conv),
-+                (f"model.language_model.layers.{layer_idx}.self_attn.k_conv1d.weight", k_conv),
-+                (f"model.language_model.layers.{layer_idx}.self_attn.v_conv1d.weight", v_conv),
-             ]
- 
-         alpha_match = _HC_ALPHA_PATTERN.match(rest)
-         if alpha_match:
-             site, alpha_name = alpha_match.groups()
-             return _convert_hc_scale(layer_idx, site, alpha_name, param)
- 
--    return convert_deepseekv3_to_hf(args, name, param)
-+    converted = convert_deepseekv3_to_hf(args, name, param)
-+    return [(_canonical_text_name(hf_name), tensor) for hf_name, tensor in converted]
-+
-+
-+def _canonical_text_name(name: str) -> str:
-+    # Only the text namespaces emitted by DeepSeek's shared converter belong here.
-+    # In particular, the output head is top-level and the vision tower is separate.
-+    if name == "lm_head.weight":
-+        return name
-+    if name in ("model.embed_tokens.weight", "model.norm.weight") or name.startswith("model.layers."):
-+        return "model.language_model." + name[len("model.") :]
-+    raise ValueError(f"Unexpected GLM-5.3-Flash text export name: {name}")
---- a/miles/backends/megatron_utils/megatron_to_hf/__init__.py
-+++ b/miles/backends/megatron_utils/megatron_to_hf/__init__.py
-@@ -51,7 +51,9 @@
-     if model_name in {"musesparkconfig", "muse_spark"}:
-         converted_named_tensors = convert_muse_spark_1x_to_hf(args, name, param)
-     elif "glm5_next" in model_name or "glm5next" in model_name:
--        converted_named_tensors = convert_glm5_next_to_hf(args.backend, name, param)
-+        converted_named_tensors = convert_glm5_next_to_hf(
-+            args.backend, name, param, hf_checkpoint=getattr(args, "hf_checkpoint", None)
++    converted = [
+         (hf_name.replace("model.", "model.language_model.", 1) if hf_name.startswith("model.") else hf_name, tensor)
+         for hf_name, tensor in _convert_text_stack(args, name, param)
+     ]
++    if not hf_checkpoint:
++        return converted
++    return [
++        (
++            hf_name,
++            _as_serving_projection(hf_checkpoint, hf_name, tensor)
++            if _is_training_fp32_projection(hf_name)
++            else tensor,
 +        )
-     elif (
-         "glm4moelite" in model_name
-         or "deepseekv3" in model_name
++        for hf_name, tensor in converted
++    ]
+ 
+ 
+ def _convert_text_stack(args, name, param):
